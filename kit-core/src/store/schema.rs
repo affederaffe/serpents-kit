@@ -19,6 +19,7 @@ diesel::table! {
         read_ts -> BigInt,
         background -> Nullable<Text>,
         preview_sender -> Nullable<Text>,
+        request -> Bool,
     }
 }
 
@@ -38,6 +39,8 @@ diesel::table! {
         edited -> Bool,
         revoked -> Bool,
         media_path -> Nullable<Text>,
+        expires_after -> BigInt,
+        expires_at -> BigInt,
     }
 }
 
@@ -167,6 +170,13 @@ diesel::table! {
 }
 
 diesel::table! {
+    notes (key) {
+        key -> Text,
+        value -> Text,
+    }
+}
+
+diesel::table! {
     drafts (chat) {
         chat -> Text,
         text -> Text,
@@ -186,4 +196,4 @@ diesel::table! {
     }
 }
 
-diesel::allow_tables_to_appear_in_same_query!(chats, messages, reactions, receipts, poll_votes, stickers, sticker_packs, group_members, history_complete, lists, list_members, status_posts, jid_alias, avatars, contacts, drafts, calls);
+diesel::allow_tables_to_appear_in_same_query!(chats, messages, reactions, receipts, poll_votes, stickers, sticker_packs, group_members, history_complete, lists, list_members, status_posts, jid_alias, avatars, contacts, notes, drafts, calls);

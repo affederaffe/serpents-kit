@@ -36,6 +36,7 @@ struct Inner {
 struct State {
     blocked: BTreeSet<String>,
     groups: HashMap<String, GroupInfo>,
+    verified: BTreeSet<String>,
     privacy: HashMap<PrivacyCategory, String>,
     follows: bool,
     /// Calls going on, and who is called.
@@ -46,6 +47,16 @@ fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+/// The way to the UI, for the walk.
+static EVENTS: std::sync::OnceLock<Sender<Event>> = std::sync::OnceLock::new();
+
+/// As if `event` had come from the service.
+pub fn tell(event: Event) {
+    if let Some(events) = EVENTS.get() {
+        let _ = events.try_send(event);
+    }
+}
+
 impl Demo {
     /// With made-up chats in an empty data folder; `linked`: without asking
     /// for a code to be scanned first.
@@ -53,7 +64,7 @@ impl Demo {
         std::fs::create_dir_all(config.media_dir())?;
         let store = Arc::new(Store::open(&config.cache_db())?);
         if store.chats()?.is_empty() {
-            content::fill(&store, now())?;
+            content::fill(&store, now(), all)?;
             // The panel shows recent and favourite ones it has the file of.
             for n in 0..6 {
                 let hash = format!("sticker:{n}");
@@ -62,6 +73,7 @@ impl Demo {
         }
         store.set_own(ME);
         let (events, received) = async_channel::unbounded();
+        let _ = EVENTS.set(events.clone());
         let state = State { groups: groups(&store), follows: true, ..State::default() };
         let inner = Arc::new(Inner { config, store, events, count: AtomicU32::new(0), state: Mutex::new(state) });
         if linked { inner.connected() } else { inner.link() }
@@ -149,8 +161,16 @@ impl Inner {
     fn link(self: &Arc<Self>) {
         self.emit(Event::QrCode { code: "This is only a demo".into(), valid_secs: 5 });
         self.later(5_000, |me| me.emit(Event::PairSuccess));
-        self.later(6_000, |me| me.emit(Event::HistorySyncProgress(60)));
-        self.later(7_000, |me| me.connected());
+        self.later(7_500, |me| me.connected());
+        let sync = |messages, percent, done| Event::HistorySync { messages, percent, done };
+        for (after, event) in [
+            (7_600, sync(0, None, false)),
+            (10_000, sync(140, Some(20), false)),
+            (11_500, sync(1_260, Some(60), false)),
+            (13_000, sync(2_345, Some(100), true)),
+        ] {
+            self.later(after, move |me| me.emit(event));
+        }
     }
 
     fn later(self: &Arc<Self>, millis: u64, then: impl FnOnce(&Arc<Self>) + Send + 'static) {
@@ -217,9 +237,15 @@ impl Inner {
         Ok(id)
     }
 
-    fn file(&self, key: &MsgKey) -> Result<PathBuf> {
+    fn file(&self, key: &MsgKey, ask_phone: bool) -> Result<PathBuf> {
         let name = self.store.raw_message(&key.chat, &key.id)?.ok_or(Fault::MessageGone)?;
-        let path = make_file(&self.config.media_dir(), &String::from_utf8_lossy(&name))?;
+        let name = String::from_utf8_lossy(&name);
+        let name = match name.strip_prefix(content::ON_PHONE) {
+            Some(_) if !ask_phone => return Err(Fault::MediaExpired.into()),
+            Some(name) => name,
+            None => &name,
+        };
+        let path = make_file(&self.config.media_dir(), name)?;
         self.store.set_media_path(&key.chat, &key.id, &path.to_string_lossy())?;
         Ok(path)
     }
@@ -265,6 +291,34 @@ impl Inner {
         self.state().groups.extend(groups(&self.store).into_iter().filter(|(jid, _)| *jid == address));
         self.emit(Event::ChatsReloaded);
         Ok(address)
+    }
+}
+
+#[async_trait]
+impl Requests for Demo {
+    async fn accept_request(&self, chat: &str) -> Result<()> {
+        self.inner.store.set_chat_flag(chat, ChatFlag::Request, 0)?;
+        self.inner.chat_changed(chat);
+        Ok(())
+    }
+    async fn decline_request(&self, chat: &str, block: bool) -> Result<()> {
+        if block {
+            self.set_blocked(chat, true).await?;
+        }
+        self.chat_action(chat, ChatAction::Delete).await
+    }
+}
+
+#[async_trait]
+impl SafetyNumbers for Demo {
+    async fn safety_number(&self, person: &str) -> Result<Option<SafetyNumber>> {
+        let digits = (0..60).map(|i| char::from(b'0' + ((i * 7 + person.len()) % 10) as u8)).collect();
+        Ok(Some(SafetyNumber { digits, code: vec![0, 159, 200, 7], verified: self.inner.state().verified.contains(person) }))
+    }
+    async fn set_verified(&self, person: &str, verified: bool) -> Result<()> {
+        let list = &mut self.inner.state().verified;
+        if verified { list.insert(person.into()) } else { list.remove(person) };
+        Ok(())
     }
 }
 
@@ -342,10 +396,10 @@ impl Backend for Demo {
         matches!(self.inner.store.raw_message(&key.chat, &key.id), Ok(Some(_)))
     }
     async fn download_media(&self, key: &MsgKey) -> Result<PathBuf> {
-        self.inner.file(key).map_err(|e| if e.fault == Fault::MediaExpired { Fault::PhoneLostFile.into() } else { e })
+        self.inner.file(key, true).map_err(|e| if e.fault == Fault::MediaExpired { Fault::PhoneLostFile.into() } else { e })
     }
     async fn download_media_from_cdn(&self, key: &MsgKey) -> Result<PathBuf> {
-        self.inner.file(key)
+        self.inner.file(key, false)
     }
     async fn send_activity(&self, _chat: &str, _activity: ChatActivity) -> Result<()> {
         Ok(())
@@ -465,6 +519,12 @@ impl Backend for Demo {
         self.offer(self)
     }
     fn stars(&self) -> Option<&dyn Stars> {
+        self.offer(self)
+    }
+    fn requests(&self) -> Option<&dyn Requests> {
+        self.offer(self)
+    }
+    fn safety_numbers(&self) -> Option<&dyn SafetyNumbers> {
         self.offer(self)
     }
     fn pins(&self) -> Option<&dyn Pins> {

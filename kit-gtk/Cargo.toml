@@ -13,6 +13,7 @@ gtk = { workspace = true }
 adw = { workspace = true }
 # For the category of notifications; GTK 4.18 needs a newer GLib anyway.
 gio = { version = "0.22", features = ["v2_70"] }
+glib-unix = "0.22"
 async-channel = { workspace = true }
 log = { workspace = true }
 env_logger = "0.11"
@@ -20,7 +21,7 @@ qrcode = { version = "0.15", default-features = false, features = ["image"] }
 gst = { package = "gstreamer", version = "0.25" }
 gst-app = { package = "gstreamer-app", version = "0.25" }
 gst-video = { package = "gstreamer-video", version = "0.25" }
-ashpd = { version = "0.14", default-features = false, features = ["async-io", "camera", "screencast", "gtk4"] }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "background", "camera", "screencast", "gtk4"] }
 linkify = "0.12.0"
 lru = "0.19.2"
 image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg"] }

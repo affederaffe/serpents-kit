@@ -74,6 +74,10 @@ pub trait Backend: Send + Sync {
     async fn set_online(&self, online: bool) -> Result<()>;
     async fn chat_action(&self, chat: &str, action: ChatAction) -> Result<()>;
     async fn set_disappearing(&self, chat: &str, seconds: u32) -> Result<()>;
+    /// The times after which messages can disappear, in seconds; 0: never.
+    fn timers(&self) -> &[u32] {
+        &[0, 86_400, 604_800, 7_776_000]
+    }
     /// Asks the phone for `count` messages older than the oldest cached one.
     /// The answer arrives as [`crate::Event::HistoryLoaded`]. The phone must be
     /// online, and may limit how far back it answers.
@@ -107,6 +111,15 @@ pub trait Backend: Send + Sync {
     /// the phone online.
     async fn refresh_from_phone(&self, _chat: &str, _message: &str) -> Result<()> {
         Ok(())
+    }
+    /// Whether others can see who is online.
+    fn has_presence(&self) -> bool {
+        true
+    }
+    /// Whether it is chosen here if the phone sends its history to a new device
+    /// (elsewhere, the phone asks).
+    fn chooses_history(&self) -> bool {
+        true
     }
     /// Whether chats can be marked as favourites.
     fn has_favourites(&self) -> bool {
@@ -164,6 +177,29 @@ pub trait Backend: Send + Sync {
     fn calls(&self) -> Option<&dyn Calls> {
         None
     }
+    fn requests(&self) -> Option<&dyn Requests> {
+        None
+    }
+    fn safety_numbers(&self) -> Option<&dyn SafetyNumbers> {
+        None
+    }
+}
+
+/// Chats that strangers began ([`ChatSummary::request`]): nobody learns that
+/// they were read, and nothing can be written, until the user accepts.
+#[async_trait]
+pub trait Requests: Send + Sync {
+    async fn accept_request(&self, chat: &str) -> Result<()>;
+    /// Deletes the chat, and with `block`, keeps it from coming back.
+    async fn decline_request(&self, chat: &str, block: bool) -> Result<()>;
+}
+
+/// Numbers that are the same on both sides only if nobody is in between.
+#[async_trait]
+pub trait SafetyNumbers: Send + Sync {
+    /// `None` until there was a message.
+    async fn safety_number(&self, person: &str) -> Result<Option<SafetyNumber>>;
+    async fn set_verified(&self, person: &str, verified: bool) -> Result<()>;
 }
 
 /// Linking with a code typed on the phone, instead of a QR code.
@@ -173,9 +209,13 @@ pub trait LinkByCode: Send + Sync {
     async fn request_pair_code(&self, phone: &str) -> Result<String>;
 }
 
-/// Groups that can be made and changed.
+/// Groups, and changing them.
 #[async_trait]
 pub trait Groups: Send + Sync {
+    /// Whether groups can be made and changed here, not only looked at.
+    fn can_change_groups(&self) -> bool {
+        true
+    }
     async fn create_group(&self, subject: &str, participants: Vec<String>) -> Result<String>;
     async fn group_info(&self, jid: &str) -> Result<GroupInfo>;
     async fn group_action(&self, jid: &str, action: GroupAction) -> Result<Option<String>>;

@@ -2,8 +2,8 @@
 //! leaves it. OpenAI's Whisper models, from whisper.cpp's repository and run
 //! by whisper.cpp through the transcribe-rs crate.
 //!
-//! Models are downloaded once, after transcription is turned on, into
-//! `<data dir>/speech-models/`. Transcripts are kept in
+//! Models are downloaded once, after transcription is turned on, into a folder
+//! that all apps with this UI share (see [`models_dir`]). Transcripts are kept in
 //! `<data dir>/transcripts/` so a voice note is transcribed only once.
 
 use std::cell::RefCell;
@@ -135,6 +135,7 @@ impl Settings {
         }
         let s: Self = std::fs::read_to_string(Self::path(data_dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         SETTINGS.set(Some(s.clone()));
+        note_use(&models_dir(data_dir), kit_core::service::get().id(), s.enabled.then(|| s.model_id()));
         s
     }
 
@@ -143,6 +144,7 @@ impl Settings {
         SETTINGS.set(Some(self.clone()));
         if before != Some((self.enabled, self.model_id())) {
             refresh_buttons(self);
+            note_use(&models_dir(data_dir), kit_core::service::get().id(), self.enabled.then(|| self.model_id()));
         }
         let text = serde_json::to_string_pretty(self).unwrap_or_default();
         if let Err(e) = std::fs::create_dir_all(data_dir).and_then(|_| std::fs::write(Self::path(data_dir), text)) {
@@ -160,8 +162,52 @@ impl Settings {
     }
 }
 
+/// Where the models are: `$XDG_DATA_HOME/speech-models` for all
+/// apps with this UI, as they are large. A profile of its own (`<APP>_DATA_DIR`)
+/// keeps them to itself.
 fn models_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("speech-models")
+    static SHARED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let shared = SHARED.get_or_init(|| {
+        let id = kit_core::service::get().id().to_uppercase();
+        if std::env::var_os(format!("{id}_DATA_DIR")).is_some() {
+            return None;
+        }
+        // In a Flatpak, XDG_DATA_HOME is the app's own; this folder is let in
+        // from outside (`--filesystem=xdg-data/speech-models:create`).
+        let base = if ashpd::is_sandboxed() {
+            std::env::var_os("HOST_XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| glib::home_dir().join(".local/share"))
+        } else {
+            glib::user_data_dir()
+        };
+        Some(base.join("speech-models"))
+    });
+    shared.clone().unwrap_or_else(|| data_dir.join("speech-models"))
+}
+
+/// Notes which model this app (`id`) uses, if any: another one must not remove it.
+fn note_use(models: &Path, id: &str, model: Option<&str>) {
+    let note = models.join("used-by").join(id);
+    let known = std::fs::read_to_string(&note).ok();
+    if known.as_deref() == model {
+        return;
+    }
+    let result = match model {
+        Some(model) => std::fs::create_dir_all(models.join("used-by")).and_then(|()| std::fs::write(&note, model)),
+        None => std::fs::remove_file(&note),
+    };
+    if let Err(e) = result {
+        log::warn!("cannot note the model in use: {e}");
+    }
+}
+
+/// The models that other apps than `id` use.
+fn used_by_others(models: &Path, id: &str) -> Vec<String> {
+    let Ok(notes) = std::fs::read_dir(models.join("used-by")) else { return vec![] };
+    notes.flatten().filter(|n| n.file_name() != id).filter_map(|n| std::fs::read_to_string(n.path()).ok()).collect()
+}
+
+fn others_use(data_dir: &Path) -> Vec<String> {
+    used_by_others(&models_dir(data_dir), kit_core::service::get().id())
 }
 
 /// Where the app's first version kept Whisper models: removed with the others.
@@ -612,9 +658,10 @@ fn check_for_update(data_dir: &Path, m: &'static Model) {
     });
 }
 
-/// Deletes downloaded models (all, or all but `keep`), and cancels their
-/// downloads.
+/// Deletes downloaded models (all, or all but `keep`) that no other app uses, and
+/// cancels their downloads.
 pub fn remove_models_except(data_dir: &Path, keep: Option<&str>) {
+    let others = others_use(data_dir);
     for m in &MODELS {
         if Some(m.id) == keep {
             continue;
@@ -622,20 +669,24 @@ pub fn remove_models_except(data_dir: &Path, keep: Option<&str>) {
         if let Some(d) = download_of(m.id) {
             d.cancel();
         }
+        if others.iter().any(|o| o == m.id) {
+            continue;
+        }
         delete_path(&model_path(data_dir, m));
         delete_path(&version_path(data_dir, m));
     }
     delete_path(&old_models_dir(data_dir));
 }
 
-/// Bytes taken by downloaded models, but for `except`.
+/// Bytes taken by downloaded models, but for `except` and those of other apps.
 fn downloaded_bytes(data_dir: &Path, except: Option<&str>) -> u64 {
-    let models: u64 = MODELS.iter().filter(|m| Some(m.id) != except).map(|m| size_on_disk(&model_path(data_dir, m))).sum();
+    let others = others_use(data_dir);
+    let models: u64 = MODELS.iter().filter(|m| Some(m.id) != except && !others.iter().any(|o| o == m.id)).map(|m| size_on_disk(&model_path(data_dir, m))).sum();
     models + size_on_disk(&old_models_dir(data_dir))
 }
 
 /// Downloads the latest version of `model` to `target`: asks the repository
-/// for it, downloads that revision's file through `<target>.part`, checks it
+/// for it, downloads that revision's file under another name first, checks it
 /// against the published SHA-256 and size, and notes the version next to it.
 /// A model downloaded before stays usable until the new one replaces it.
 fn fetch(model: &Model, target: &Path, cancel: &AtomicBool, progress: impl Fn(f64)) -> Result<(), DownloadError> {
@@ -643,7 +694,8 @@ fn fetch(model: &Model, target: &Path, cancel: &AtomicBool, progress: impl Fn(f6
     let dir = target.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let version = latest(model.file)?;
-    let part = dir.join(format!("{}.part", model.file));
+    // Another app may be downloading the same one.
+    let part = dir.join(format!("{}.{}.part", model.file, kit_core::service::get().id()));
     let response = ureq::get(&format!("{REPO_FILES}/{}/{}", version.revision, model.file)).call()?;
     let mut body = response.into_body().into_reader();
     let mut file = std::fs::File::create(&part)?;
@@ -900,11 +952,23 @@ pub fn settings_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
     // The model in use: transcription stays on and offers to download it again.
     delete.connect_clicked(glib::clone!(
         #[strong] data_dir,
+        #[strong] ui,
         move |_| {
-            let m = Settings::load(&data_dir).model();
-            delete_path(&model_path(&data_dir, m));
-            delete_path(&version_path(&data_dir, m));
-            UPDATES.with_borrow_mut(|u| u.remove(m.id));
+            glib::spawn_future_local(glib::clone!(
+                #[strong] data_dir,
+                #[strong] ui,
+                async move {
+                    let m = Settings::load(&data_dir).model();
+                    if others_use(&data_dir).iter().any(|o| o == m.id)
+                        && !crate::dialogs::confirm(&ui, &fl!("transcription-delete-shared"), &fl!("transcription-delete-shared-body"), &fl!("delete")).await
+                    {
+                        return;
+                    }
+                    delete_path(&model_path(&data_dir, m));
+                    delete_path(&version_path(&data_dir, m));
+                    UPDATES.with_borrow_mut(|u| u.remove(m.id));
+                }
+            ));
         }
     ));
     language.connect_selected_notify(glib::clone!(
@@ -1125,6 +1189,23 @@ mod tests {
         keep(&dir, &key, &new);
         assert_eq!(cached(&dir, &key), Some(new));
         assert!(!old.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apps_know_which_models_others_use() {
+        let dir = std::env::temp_dir().join(format!("kit-models-{}", std::process::id()));
+        assert!(used_by_others(&dir, "one").is_empty());
+        note_use(&dir, "one", Some("whisper-small"));
+        note_use(&dir, "two", Some("whisper-large"));
+        assert_eq!(used_by_others(&dir, "one"), ["whisper-large"]);
+        note_use(&dir, "two", Some("whisper-tiny"));
+        assert_eq!(used_by_others(&dir, "one"), ["whisper-tiny"]);
+        // Turned off there.
+        note_use(&dir, "two", None);
+        note_use(&dir, "two", None);
+        assert!(used_by_others(&dir, "one").is_empty());
+        assert_eq!(used_by_others(&dir, "two"), ["whisper-small"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -16,8 +16,9 @@ CREATE TABLE chats (
     parent       TEXT,
     read_ts      INTEGER NOT NULL DEFAULT 0, -- read (here or on another device) up to this time
     background   TEXT,               -- its own background picture, a file in the data directory
-    preview_sender TEXT              -- in a group: who wrote `preview` (an address, "me" for us);
+    preview_sender TEXT,             -- in a group: who wrote `preview` (an address, "me" for us);
                                      -- NULL for system messages and calls
+    request      INTEGER NOT NULL DEFAULT 0 -- from someone we have not agreed to talk to yet
 );
 CREATE TABLE messages (
     chat         TEXT NOT NULL,
@@ -34,9 +35,13 @@ CREATE TABLE messages (
     edited       INTEGER NOT NULL DEFAULT 0,
     revoked      INTEGER NOT NULL DEFAULT 0,
     media_path   TEXT,
+    expires_after INTEGER NOT NULL DEFAULT 0, -- disappears so many seconds after it was read (or sent); 0: stays
+    expires_at   INTEGER NOT NULL DEFAULT 0, -- when that is; 0: not read yet
     PRIMARY KEY (chat, id)
 );
 CREATE INDEX messages_by_time ON messages(chat, ts);
+CREATE INDEX messages_by_id ON messages(id);
+CREATE INDEX messages_by_end ON messages(expires_at) WHERE expires_at > 0;
 CREATE TABLE reactions (
     chat   TEXT NOT NULL,
     id     TEXT NOT NULL,
@@ -130,6 +135,10 @@ CREATE TABLE contacts (
     name       TEXT,
     push_name  TEXT,
     masked_number TEXT               -- "+49∙∙∙∙∙∙∙∙∙81": shown while the service keeps the full one back
+);
+CREATE TABLE notes (               -- what a backend keeps for itself
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 CREATE TABLE drafts (
     chat TEXT PRIMARY KEY,

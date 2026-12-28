@@ -101,6 +101,9 @@ pub struct ChatSummary {
     pub ephemeral: u32,
     /// For community subgroups: the parent community.
     pub parent: Option<String>,
+    /// From someone we have not agreed to talk to yet (see
+    /// [`crate::backend::Requests`]).
+    pub request: bool,
 }
 
 impl ChatSummary {
@@ -123,6 +126,7 @@ impl ChatSummary {
             locked: false,
             ephemeral: 0,
             parent: None,
+            request: false,
         }
     }
 
@@ -534,12 +538,39 @@ pub struct PollTally {
     pub voters: Vec<String>,
 }
 
+/// How a part of a message's text looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextStyle {
+    Bold,
+    Italic,
+    Strikethrough,
+    Monospace,
+    /// Hidden until one asks to see it.
+    Spoiler,
+}
+
+/// From `start` to before `end`, in bytes of [`Content::text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyledRange {
+    pub start: usize,
+    pub end: usize,
+    pub style: TextStyle,
+}
+
+/// `text` with everything that is hidden until asked for made unreadable.
+pub fn without_spoilers(text: &str, styles: &[StyledRange]) -> String {
+    let hidden = |at: usize| styles.iter().any(|s| s.style == TextStyle::Spoiler && (s.start..s.end).contains(&at));
+    text.char_indices().map(|(at, c)| if hidden(at) && !c.is_whitespace() { '▒' } else { c }).collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub key: MsgKey,
     pub sender_name: String,
     pub timestamp: i64,
     pub content: Content,
+    /// Of the content's text.
+    pub styles: Vec<StyledRange>,
     pub quoted: Option<Quoted>,
     pub forwarded: bool,
     pub status: MessageStatus,
@@ -563,6 +594,27 @@ pub enum ViewOnceState {
 }
 
 impl ChatMessage {
+    /// What [`Content::summary`] says, without giving away what is hidden.
+    pub fn summary(&self) -> Summary {
+        if self.styles.iter().all(|s| s.style != TextStyle::Spoiler) {
+            return self.content.summary();
+        }
+        let mut content = self.content.clone();
+        match &mut content {
+            Content::Text { text, .. }
+            | Content::Image { caption: Some(text), .. }
+            | Content::Video { caption: Some(text), .. }
+            | Content::Document { caption: Some(text), .. } => *text = without_spoilers(text, &self.styles),
+            _ => {}
+        }
+        content.summary()
+    }
+
+    /// The same in the user's language.
+    pub fn preview(&self) -> String {
+        self.summary().text()
+    }
+
     /// The state of view-once media at `now` (Unix seconds), by WhatsApp's
     /// rules: opened once its status is "played". `None` for anything else.
     pub fn view_once_state(&self, now: i64) -> Option<ViewOnceState> {
@@ -663,6 +715,17 @@ pub struct NewEvent {
     pub location: Option<String>,
     /// Attach a new video call link.
     pub with_call_link: bool,
+}
+
+/// What two people compare to be sure that nobody is between them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyNumber {
+    /// To be read out: digits only.
+    pub digits: String,
+    /// To be scanned: what the QR code holds.
+    pub code: Vec<u8>,
+    /// The user compared it, and it was right.
+    pub verified: bool,
 }
 
 /// Group or community details for the info pane.

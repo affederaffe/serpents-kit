@@ -225,7 +225,7 @@ pub fn inline(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
         move |g, _, _, _| {
             g.set_state(gtk::EventSequenceState::Claimed);
             let key = key_of(&m);
-            // Only the phone has it: fetched here first, the viewer opens with it.
+            // Only the phone has it: the first click fetches it, the next one opens it.
             if cached(&key).is_none() && FAILED.with_borrow(|f| f.get(&key) == Some(&true)) {
                 load_from_phone(&ui, &m);
             } else {
@@ -238,7 +238,7 @@ pub fn inline(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
 }
 
 /// Asks the phone for a photo the server no longer has, with a spinner
-/// in its place meanwhile; opens the viewer once it is here.
+/// in its place meanwhile. It is then shown in the chat; another click enlarges it.
 fn load_from_phone(ui: &Rc<Ui>, m: &ChatMessage) {
     let key = key_of(m);
     if !FROM_PHONE.with_borrow_mut(|p| p.insert(key.clone())) {
@@ -260,10 +260,7 @@ fn load_from_phone(ui: &Rc<Ui>, m: &ChatMessage) {
             };
             FROM_PHONE.with_borrow_mut(|p| p.remove(&key));
             match tex {
-                Ok(tex) => {
-                    publish(key, Ok(tex));
-                    open(&ui, &m);
-                }
+                Ok(tex) => publish(key, Ok(tex)),
                 Err(e) => {
                     // The button again, to try once more.
                     for (pic, badge) in shown_copies(&key) {

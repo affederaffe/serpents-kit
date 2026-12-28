@@ -70,7 +70,13 @@ impl QrCode {
 
     /// Shows the QR code for `code`; `None`: an empty place.
     pub fn set_code(&self, code: Option<&str>) {
-        self.imp().picture.replace(code.map(picture));
+        self.imp().picture.replace(code.map(|c| picture(c.as_bytes())));
+        self.queue_draw();
+    }
+
+    /// The same for a code that is not text.
+    pub fn set_bytes(&self, code: &[u8]) {
+        self.imp().picture.replace(Some(picture(code)));
         self.queue_draw();
     }
 }
@@ -82,8 +88,8 @@ fn square(width: i32, height: i32) -> graphene::Rect {
 }
 
 /// The code with the quiet zone around it that scanners need.
-fn picture(code: &str) -> gdk::Texture {
-    let qr = qrcode::QrCode::new(code.as_bytes()).expect("QR payload fits");
+fn picture(code: &[u8]) -> gdk::Texture {
+    let qr = qrcode::QrCode::new(code).expect("QR payload fits");
     let image = qr.render::<image::Luma<u8>>().quiet_zone(true).module_dimensions(MODULE, MODULE).build();
     let (width, height) = image.dimensions();
     let bytes = glib::Bytes::from_owned(image.into_raw());
@@ -97,7 +103,7 @@ mod tests {
     #[test]
     fn the_picture_is_larger_than_it_is_shown() {
         let code = "2@abcdefghijklmnopqrstuvwxyz0123456789,ABCDEFGHIJKLMNOPQRSTUVWXYZ+/=,abcdefghijklmnopqrstuvwxyz0123456789=";
-        let p = picture(code);
+        let p = picture(code.as_bytes());
         assert_eq!(p.width(), p.height());
         assert!(p.width() > MAX, "{}", p.width());
     }

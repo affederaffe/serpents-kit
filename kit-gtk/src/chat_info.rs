@@ -64,6 +64,7 @@ pub fn show(ui: &Rc<Ui>, jid: &str) {
             let (dialog, page) = frame(ui, jid, &name, &subtitle);
             about_contact(ui, &page, jid);
             media_group(ui, &dialog, &page, jid);
+            crate::safety::group(ui, &page, jid);
             common_groups(ui, &dialog, &page, jid, &name);
             // Settings of a chat: only once there is one.
             if store.chat(jid).ok().flatten().is_some() {
@@ -354,6 +355,9 @@ fn common_groups(ui: &Rc<Ui>, dialog: &adw::Dialog, page: &adw::PreferencesPage,
         .title(fl!("new-group-with", name = name))
         .start_icon_name("system-users-symbolic")
         .build();
+    let change = ui.backend.groups().is_some_and(|g| g.can_change_groups());
+    add.set_visible(change);
+    create.set_visible(change);
     group.add(&add);
     group.add(&create);
     page.add(&group);

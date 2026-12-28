@@ -10,7 +10,7 @@ use adw::prelude::*;
 use kit_gtk::{glib, gtk};
 use gtk::gio;
 
-use crate::content::{GARDEN_NEWS, GARDEN_TOOLS, HIKING};
+use crate::content::{GARDEN_NEWS, GARDEN_TOOLS, HIKING, STRANGER};
 
 static FAILURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -36,7 +36,7 @@ fn check(what: &str, ok: bool) {
 }
 
 /// Begins once the window is there, and ends the app.
-pub fn start(all: bool) {
+pub fn start(all: bool, link: bool) {
     glib::log_set_writer_func(|level, fields| {
         let field = |key: &str| fields.iter().find(|f| f.key() == key).and_then(|f| f.value_str()).unwrap_or_default();
         // The walk's bus has no service for notifications, and its screen no
@@ -48,11 +48,10 @@ pub fn start(all: bool) {
         glib::LogWriterOutput::Handled
     });
     glib::spawn_future_local(async move {
-        walk(all).await;
+        if link { linking().await } else { walk(all).await }
         let failures = FAILURES.lock().unwrap().len();
         eprintln!("{failures} failed");
-        window().close();
-        gio::Application::default().expect("the app").quit();
+        command("quit", None);
     });
 }
 
@@ -67,10 +66,12 @@ fn window() -> adw::ApplicationWindow {
 
 /// Every visible widget of a kind below `root`.
 fn all_of<T: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>) -> Vec<T> {
+    all_of_hidden(root).into_iter().filter(|w: &T| w.is_mapped()).collect()
+}
+
+/// Those that are not shown, too.
+fn all_of_hidden<T: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>) -> Vec<T> {
     fn collect<T: IsA<gtk::Widget>>(w: &gtk::Widget, found: &mut Vec<T>) {
-        if !w.is_mapped() {
-            return;
-        }
         if let Some(t) = w.downcast_ref::<T>() {
             found.push(t.clone());
         }
@@ -189,6 +190,180 @@ async fn open(chat: &str, text: &str) {
     check(&format!("open {chat}"), shows(&window(), text).await);
 }
 
+/// From the code to scan to the chats, and the card about the first sync.
+async fn linking() {
+    pause(100).await;
+    let w = window();
+    check("the code", shows(&w, "Nothing to scan").await);
+    let turning = || all_of::<adw::Spinner>(&w).len();
+    check("nothing scanned yet", turning() == 0);
+    picture("code").await;
+    check("scanned", shows(&w, "Linked. Setting up").await && turning() == 1);
+    picture("scanned").await;
+    check("the chats", shows(&w, "Hiking club").await);
+    check("sync begins", shows(&w, "Syncing messages: 0 messages").await);
+    let bar = || all_of::<gtk::ProgressBar>(&w).into_iter().next();
+    check("sync goes on", shows(&w, "Syncing messages: 1260 messages").await && bar().is_some_and(|b| (b.fraction() - 0.6).abs() < 0.01));
+    picture("sync").await;
+    check("sync ends", shows(&w, "2345 messages").await);
+    pause(2_600).await;
+    check("the card goes", bar().is_none() && label(&w, "Syncing").is_none());
+    picture("vivid chat list").await;
+
+    // Unlinked: the connection ends first, which is not worth a word.
+    let lost = || label(&w, "lost. Reconnecting").is_some();
+    crate::backend::tell(kit_core::Event::Disconnected);
+    pause(1_000).await;
+    crate::backend::tell(kit_core::Event::LoggedOut { reason: "a test".into() });
+    pause(3_500).await;
+    check("no word about the connection", !lost());
+    // It is, if it stays away.
+    crate::backend::tell(kit_core::Event::Disconnected);
+    pause(4_600).await;
+    check("the connection is lost", lost());
+}
+
+/// In the narrowest window, and with messages of long words, the buttons in the
+/// title bar are all there.
+async fn narrow(w: &adw::ApplicationWindow) {
+    open("person:hugo", "Happy birthday").await;
+    let list = label(w, "Happy birthday").and_then(|l| l.ancestor(gtk::ScrolledWindow::static_type())).and_downcast::<gtk::ScrolledWindow>().expect("the messages");
+    let size = (w.width(), w.height());
+    w.set_default_size(360, size.1);
+    pause(700).await;
+    check("narrow", w.width() <= 400);
+    let adj = list.vadjustment();
+    for step in 0..30 {
+        adj.set_value(f64::from(step) * adj.page_size() * 0.7);
+        pause(120).await;
+        for row in all_of::<gtk::Box>(w).into_iter().filter(|b| b.has_css_class("message-row")) {
+            let least = row.measure(gtk::Orientation::Horizontal, -1).0;
+            if least > 340 {
+                let words = all_of::<gtk::Label>(&row).iter().map(|l| l.text().chars().take(25).collect::<String>()).collect::<Vec<_>>();
+                fail(format!("a message {least} px wide: {words:?}"));
+            }
+        }
+        if step == 1 {
+            picture("narrow").await;
+        }
+        if outside(w) > 0 {
+            fail("buttons outside the window");
+        }
+    }
+    // The chat list, also with many lists of one's own.
+    let split = all_of::<adw::NavigationSplitView>(w).into_iter().next().expect("the two panes");
+    let filters = split.sidebar().and_then(|s| all_of_hidden::<adw::ToggleGroup>(&s).into_iter().next()).expect("the filters");
+    let more: Vec<adw::Toggle> = (0..12).map(|n| adw::Toggle::builder().label(format!("A list {n}")).build()).collect();
+    more.iter().for_each(|t| filters.add(t.clone()));
+    split.set_show_content(false);
+    pause(700).await;
+    check("the chat list, too", outside(w) == 0 && label(w, "Hiking club").is_some());
+    picture("narrow chat list").await;
+    more.iter().for_each(|t| filters.remove(t));
+    w.set_default_size(size.0, size.1);
+    pause(500).await;
+}
+
+/// How many of the title bars' buttons are not in the window.
+fn outside(w: &adw::ApplicationWindow) -> usize {
+    let bars = all_of::<adw::HeaderBar>(w);
+    if bars.is_empty() {
+        fail("no title bar");
+    }
+    bars.iter().flat_map(all_of::<gtk::Button>).filter(|b| b.compute_bounds(w).is_none_or(|r| r.x() < 0.0 || r.x() + r.width() > w.width() as f32)).count()
+}
+
+/// One that only the phone has: a click gets it, but only the next one enlarges it.
+async fn old_photo(w: &adw::ApplicationWindow) {
+    let list = label(w, "by the door").and_then(|l| l.ancestor(gtk::ScrolledWindow::static_type())).and_downcast::<gtk::ScrolledWindow>().expect("the messages");
+    list.vadjustment().set_value(0.0);
+    check("further up", shows(w, "One the phone has").await);
+    pause(500).await;
+    let frame = label(w, "One the phone has")
+        .and_then(|l| std::iter::successors(l.parent(), |p| p.parent()).find_map(|p| all_of::<gtk::Overlay>(&p).into_iter().find(|o| o.has_css_class("image-message"))))
+        .expect("the photo");
+    let photo = all_of::<gtk::Picture>(&frame).into_iter().next().expect("its picture");
+    let waits = || all_of::<gtk::Stack>(&frame).iter().any(|s| s.visible_child_name().as_deref() == Some("button"));
+    let click = || {
+        let clicks = photo.observe_controllers().iter::<glib::Object>().flatten().find_map(|c| c.downcast::<gtk::GestureClick>().ok()).expect("a click");
+        clicks.emit_by_name::<()>("released", &[&1i32, &5f64, &5f64]);
+    };
+    let enlarged = || all_of::<gtk::Widget>(w).iter().any(|p| p.has_css_class("lightbox"));
+    check("an old photo", waits() && photo.has_css_class("blurred"));
+    click();
+    pause(1_200).await;
+    check("it is here", !waits() && !photo.has_css_class("blurred"));
+    check("and not enlarged", !enlarged());
+    click();
+    pause(700).await;
+    check("enlarged when clicked", enlarged());
+    all_of::<gtk::Button>(w).into_iter().find(|b| b.widget_name() == "lightbox-close").expect("the way back").emit_clicked();
+    pause(400).await;
+    check("and back in the chat", !enlarged());
+    let end = list.vadjustment();
+    end.set_value(end.upper() - end.page_size());
+    check("down again", shows(w, "by the door").await);
+}
+
+/// Answering from a notification, and going on without the window.
+async fn reply_and_background(w: &adw::ApplicationWindow) {
+    let small = || gtk::Window::list_toplevels().into_iter().filter_map(|t| t.downcast::<adw::Window>().ok()).find(|t| t.is_visible());
+    command("reply", Some("person:david"));
+    pause(700).await;
+    let window = small().expect("the small window");
+    check("reply window", shows(&window, "The tent is dry again.").await && label(&window, "David Lindqvist").is_some());
+    picture_of(&window, "reply").await;
+    let field = all_of::<gtk::TextView>(&window).into_iter().next().expect("its text box");
+    field.buffer().set_text("From the small window");
+    button(&window, "-send-").expect("its button").emit_clicked();
+    pause(700).await;
+    check("it closes", small().is_none());
+    open("person:david", "From the small window").await;
+
+    // A stranger's request opens the app instead.
+    if label(w, "~Jo").is_some() {
+        command("reply", Some(STRANGER));
+        pause(500).await;
+        check("no reply to strangers", small().is_none() && shows(w, "wants to write").await);
+    }
+
+    command("preferences", None);
+    pause(700).await;
+    let settings = window_dialog();
+    let row = |title: &str| all_of::<adw::SwitchRow>(&settings).into_iter().find(|r| r.title() == title);
+    // It is on the page about the app; both are there at once, but one is shown.
+    if row("Keep running when the window is closed").is_none() {
+        let stack = all_of::<adw::ViewStack>(&settings).into_iter().next();
+        stack.inspect(|s| s.set_visible_child_name("app"));
+        pause(400).await;
+    }
+    let switch = row("Keep running when the window is closed").expect("the switch");
+    switch.set_active(true);
+    close_dialogs().await;
+    w.close();
+    pause(300).await;
+    check("the window is gone", !w.is_visible());
+    command("show-window", None);
+    pause(500).await;
+    check("and back", w.is_visible() && label(w, "Hiking club").is_some());
+}
+
+fn window_dialog() -> adw::Dialog {
+    window().visible_dialog().expect("a dialog")
+}
+
+/// The card can be closed, and stays away.
+async fn close_the_sync_card(w: &adw::ApplicationWindow) {
+    crate::backend::tell(kit_core::Event::HistorySync { messages: 1, percent: None, done: false });
+    check("sync card", shows(w, "Syncing messages: 1 message").await);
+    let card = all_of::<gtk::Box>(w).into_iter().find(|b| b.has_css_class("sync-card")).expect("the card");
+    button(&card, "window-close").expect("its button").emit_clicked();
+    pause(500).await;
+    crate::backend::tell(kit_core::Event::HistorySync { messages: 1, percent: None, done: false });
+    pause(500).await;
+    check("closed for good", label(w, "Syncing").is_none());
+}
+
 async fn walk(all: bool) {
     pause(100).await;
     let w = window();
@@ -231,6 +406,14 @@ async fn walk(all: bool) {
         open(chat, text).await;
     }
     picture("group chat").await;
+    open("person:david", "not a word").await;
+    picture("hidden text").await;
+    let secret = label(&w, "not a word").expect("the message");
+    check("hidden text", !secret.text().contains("kayak") && secret.text().contains('▒') && secret.text().contains("boats.example.org"));
+    check("it can be clicked", secret.emit_by_name::<bool>("activate-link", &[&"spoiler:"]));
+    check("shown", shows(&w, "he gets a kayak").await);
+    picture("shown text").await;
+    open(HIKING, "River tour").await;
     check("poll", shows(&w, "Which day suits you?").await);
     let hiking = label(&w, "Could someone pick me up").expect("a message");
     menu_command(&hiking, "msg.react-0");
@@ -242,6 +425,7 @@ async fn walk(all: bool) {
 
     open("person:anna", "by the door").await;
     picture("direct chat").await;
+    old_photo(&w).await;
     let ours = label(&w, "by the door").expect("our message");
     dialog("message info", "Read", || menu_command(&ours, "msg.info")).await;
     let menu = menu_button(&w, "conv.info").expect("the chat's menu");
@@ -281,6 +465,10 @@ async fn walk(all: bool) {
         check("no optional commands", !offered.iter().any(|c| OPTIONAL.contains(&c.as_str())));
         check("no call buttons", button(&w, "call-start").is_none() && button(&w, "camera-video").is_none());
     }
+
+    close_the_sync_card(&w).await;
+    narrow(&w).await;
+    reply_and_background(&w).await;
 
     // Windows. The texts are the headings they have.
     dialog("settings", if all { "Last seen" } else { "Blocked contacts" }, || command("preferences", None)).await;
@@ -327,6 +515,47 @@ fn drawn(w: &adw::ApplicationWindow) -> usize {
 
 /// What not every messenger has.
 async fn features(w: &adw::ApplicationWindow) {
+    // A stranger's request: no text box until it is accepted.
+    let writable = || all_of::<gtk::TextView>(w).iter().any(|t| t.is_editable());
+    open(STRANGER, "bicycle").await;
+    check("a request", shows(w, "wants to write to you").await && !writable());
+    picture("request").await;
+    button(w, "Accept").expect("the accept button").emit_clicked();
+    pause(500).await;
+    check("accepted", writable() && button(w, "Accept").is_none());
+
+    open("person:anna", "by the door").await;
+    menu_command(&menu_button(w, "conv.info").expect("the chat's menu"), "conv.info");
+    pause(1_000).await;
+    let info = window().visible_dialog().expect("her info");
+    let row = all_of::<adw::ActionRow>(&info).into_iter().find(|r| r.title() == "Safety number");
+    check("safety number", row.is_some());
+    if let Some(row) = row {
+        check("not verified", row.subtitle().is_some_and(|s| s == "Not verified"));
+        row.emit_activate();
+        pause(1_000).await;
+        let number = window().visible_dialog().expect("the number");
+        check("its digits", label(&number, "18529").is_some());
+        picture("safety number").await;
+        all_of::<adw::SwitchRow>(&number).into_iter().next().expect("the switch").set_active(true);
+        pause(300).await;
+        check("verified", row.subtitle().is_some_and(|s| s == "Verified"));
+    }
+    close_dialogs().await;
+
+    // Whom to forward to: those saved; others only when looked for; no addresses.
+    menu_command(&label(w, "by the door").expect("our message"), "msg.forward");
+    pause(800).await;
+    let picker = window().visible_dialog().expect("the picker");
+    check("saved people", label(&picker, "Farid Haddad").is_some() && label(&picker, "+49").is_some());
+    check("nobody else", label(&picker, "Jo").is_none() && label(&picker, "000009").is_none());
+    check("no addresses", label(&picker, "person:").is_none() && label(&picker, "tel:").is_none());
+    picture("picker").await;
+    let field = all_of::<gtk::SearchEntry>(&picker).into_iter().next().expect("its search");
+    field.set_text("jo");
+    check("others when looked for", shows(&picker, "Jo").await && label(&picker, "Farid").is_none());
+    close_dialogs().await;
+
     let stickers = all_of::<gtk::MenuButton>(w).into_iter().find(|b| b.icon_name().is_some_and(|i| i.contains("-sticker-"))).expect("the stickers");
     stickers.popup();
     pause(1_000).await;

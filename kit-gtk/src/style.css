@@ -206,6 +206,13 @@ listview.message-list {
 }
 
 /* The search bar: an entry, with the picture of the chat searched in it. */
+/* The first sync, above the chats. */
+.sync-card {
+  padding: 6px 6px 12px 12px;
+}
+.sync-card progressbar {
+  margin-right: 6px;
+}
 .search-bar {
   border-radius: 9px;
   background-color: color-mix(in srgb, currentColor 10%, transparent);

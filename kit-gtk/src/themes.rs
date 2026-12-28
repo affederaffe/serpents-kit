@@ -45,7 +45,13 @@ impl Themes {
     /// Applies the themes now and whenever the light/dark style changes.
     pub fn connect(&self, ui: &Rc<Ui>) {
         self.apply(ui);
-        adw::StyleManager::default().connect_dark_notify(glib::clone!(
+        let style = adw::StyleManager::default();
+        style.connect_dark_notify(glib::clone!(
+            #[strong] ui,
+            move |_| ui.themes.apply(&ui)
+        ));
+        // Coloured icons keep away from it.
+        style.connect_accent_color_notify(glib::clone!(
             #[strong] ui,
             move |_| ui.themes.apply(&ui)
         ));
@@ -172,8 +178,8 @@ const TINTS: [(&str, &str, &str); 7] = [
 
 /// Coloured icons (widgets with a class `tint-…`, see [`crate::util::tint`]),
 /// the pages at the bottom of the window and of the settings, people's names
-/// and messages, and the unread numbers.
-fn colorful_css(colors: &Colors, dark: bool) -> String {
+/// and messages. `accent`: the accent colour, which the unread numbers have.
+fn colorful_css(colors: &Colors, accent: Color, dark: bool) -> String {
     let mut css = String::from(":root {");
     for (name, light, night) in TINTS {
         css.push_str(&format!(" --tint-{name}: {};", if dark { night } else { light }));
@@ -211,11 +217,58 @@ fn colorful_css(colors: &Colors, dark: bool) -> String {
              .bubble.outgoing.replying { outline-color: var(--own-bubble); }\n",
         );
     }
-    css.push_str(
-        ".unread-badge { background-color: var(--tint-pink); color: var(--unread-text); }\n",
-    );
-    css.push_str(&format!(":root {{ --unread-text: {}; }}\n", if dark { "black" } else { "white" }));
+    for (mark, name) in mark_tints(accent, dark) {
+        css.push_str(&format!("image.{mark} {{ color: var(--tint-{name}); }}\n"));
+    }
     css
+}
+
+/// The marks of a chat in the list, beside its unread number, with the colours
+/// that suit them, best first.
+const MARKS: [(&str, [&str; 4]); 3] = [
+    ("mark-pinned", ["orange", "yellow", "pink", "blue"]),
+    ("mark-muted", ["red", "pink", "orange", "blue"]),
+    ("mark-timer", ["teal", "green", "blue", "yellow"]),
+];
+/// Colours less than this apart (in degrees of hue) look alike at that size.
+const APART: f64 = 30.0;
+
+/// Which colour each mark gets, so that it is not taken for the unread number in
+/// the accent colour, nor for another mark.
+fn mark_tints(accent: Color, dark: bool) -> [(&'static str, &'static str); 3] {
+    let hue_of = |name: &str| TINTS.iter().find(|t| t.0 == name).and_then(|t| Color::parse(if dark { t.2 } else { t.1 })).and_then(hue);
+    let mut taken: Vec<f64> = hue(accent).into_iter().collect();
+    MARKS.map(|(mark, names)| {
+        // How far a colour is from the nearest one taken.
+        let distance = |name: &&str| {
+            let h = hue_of(name).unwrap_or_default();
+            taken.iter().map(|t| { let d = (h - t).abs(); d.min(360.0 - d) }).fold(360.0, f64::min)
+        };
+        let name = names.into_iter().find(|n| distance(n) >= APART).unwrap_or_else(|| {
+            names.into_iter().max_by(|a, b| distance(a).total_cmp(&distance(b))).unwrap_or(names[0])
+        });
+        taken.extend(hue_of(name));
+        (mark, name)
+    })
+}
+
+/// The hue in degrees; `None` for greys.
+fn hue(c: Color) -> Option<f64> {
+    let (r, g, b) = (f64::from(c.r), f64::from(c.g), f64::from(c.b));
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let range = max - min;
+    if range < 20.0 {
+        return None;
+    }
+    let sixth = if max == r { (g - b) / range } else if max == g { (b - r) / range + 2.0 } else { (r - g) / range + 4.0 };
+    Some((sixth * 60.0).rem_euclid(360.0))
+}
+
+/// The accent colour chosen in the desktop's settings.
+fn system_accent() -> Color {
+    let c = adw::StyleManager::default().accent_color_rgba();
+    let byte = |c: f32| (c * 255.0).round() as u8;
+    Color::rgb(byte(c.red()), byte(c.green()), byte(c.blue()))
 }
 
 /// A background picture faded towards the window colour by `dim` (0–1).
@@ -287,7 +340,7 @@ fn app_css(entry: &ThemeEntry, dark: bool) -> String {
         css.push_str(&format!(".chat-backdrop {{ {backdrop}}}\n"));
     }
     if entry.theme.colored_icons {
-        css.push_str(&colorful_css(&colors, dark));
+        css.push_str(&colorful_css(&colors, colors.primary.unwrap_or_else(system_accent), dark));
     }
     css
 }
@@ -454,9 +507,7 @@ fn swatch(_ui: &Rc<Ui>, entry: Option<&ThemeEntry>) -> gtk::Widget {
         }
         let r = if colorful { r - 3.0 } else { r };
         // Without colours of its own, it has the system's accent colour.
-        let system = adw::StyleManager::default().accent_color_rgba();
-        let byte = |c: f32| (c * 255.0).round() as u8;
-        let system = Color::rgb(byte(system.red()), byte(system.green()), byte(system.blue()));
+        let system = system_accent();
         let (first, second) = if colorful {
             (colors.primary.or(Some(system)), colors.secondary.or(Color::parse(if dark { TINTS[6].2 } else { TINTS[6].1 })))
         } else {
@@ -915,6 +966,27 @@ mod tests {
         let chat = chat_css(Path::new("/data/chat-backgrounds/a.jpg"), 0.3);
         assert!(chat.starts_with(".kit-chat .chat-backdrop { background-image:"), "{chat}");
         assert!(!chat.contains("color:") && !chat.contains("--accent") && !chat.contains("bubble"), "{chat}");
+    }
+
+    #[test]
+    fn marks_differ_from_the_unread_number_and_each_other() {
+        // The accent colours GNOME offers, and two themes' own.
+        for accent in ["#3584e4", "#2190a4", "#3a944a", "#c88800", "#ed5b00", "#e62d42", "#d56199", "#9141ac", "#6f8396", "#c64600", "#008a6e", "#808080"] {
+            let accent = Color::parse(accent).unwrap();
+            for dark in [false, true] {
+                let marks = mark_tints(accent, dark);
+                let mut hues: Vec<f64> = marks.iter().map(|(_, n)| TINTS.iter().find(|t| t.0 == *n).unwrap()).filter_map(|t| hue(Color::parse(if dark { t.2 } else { t.1 }).unwrap())).collect();
+                hues.extend(hue(accent));
+                for (i, a) in hues.iter().enumerate() {
+                    for b in &hues[..i] {
+                        let d = (a - b).abs();
+                        assert!(d.min(360.0 - d) >= APART, "{accent:?}, dark {dark}: {marks:?} {hues:?}");
+                    }
+                }
+            }
+        }
+        // With GNOME's blue, teal would be close.
+        assert_eq!(mark_tints(Color::rgb(0x35, 0x84, 0xe4), false), [("mark-pinned", "orange"), ("mark-muted", "red"), ("mark-timer", "green")]);
     }
 
     #[test]

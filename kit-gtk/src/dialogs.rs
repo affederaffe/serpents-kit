@@ -23,8 +23,14 @@ pub fn timer_label(seconds: u32) -> String {
         604_800 => fl!("timer-7-days"),
         7_776_000 => fl!("timer-90-days"),
         s => {
-            let days = s / 86_400;
-            fl!("timer-days", count = days)
+            let (id, unit) = [(86_400, 'd'), (3600, 'h'), (60, 'm')].into_iter().find(|(n, _)| s % n == 0).map_or(('s', 1), |(n, id)| (id, n));
+            let count = s / unit;
+            match id {
+                'd' => fl!("timer-days", count = count),
+                'h' => fl!("timer-hours", count = count),
+                'm' => fl!("timer-minutes", count = count),
+                _ => fl!("timer-seconds", count = count),
+            }
         }
     }
 }
@@ -63,14 +69,7 @@ pub(crate) async fn confirm(ui: &Rc<Ui>, heading: &str, body: &str, ok: &str) ->
 
 /// Contact picker (known contacts and direct chats) with search.
 pub(crate) async fn pick_contacts(ui: &Rc<Ui>, heading: &str, ok: &str, multiple: bool) -> Option<Vec<String>> {
-    let mut people = ui.backend.store().contacts().unwrap_or_default();
-    for c in ui.backend.store().chats().unwrap_or_default() {
-        if c.kind == ChatKind::Direct && !people.iter().any(|(j, _)| *j == c.jid) {
-            let name = crate::sidebar::display_name(ui, &c);
-            people.push((c.jid, name));
-        }
-    }
-    people.sort_by_key(|a| a.1.to_lowercase());
+    let people = pickable(ui.backend.store());
 
     let dialog = adw::AlertDialog::new(Some(heading), None);
     dialog.add_response("cancel", &fl!("cancel"));
@@ -79,9 +78,9 @@ pub(crate) async fn pick_contacts(ui: &Rc<Ui>, heading: &str, ok: &str, multiple
     let search = gtk::SearchEntry::new();
     let list = gtk::ListBox::new();
     list.add_css_class("boxed-list");
-    let mut checks: Vec<(String, gtk::CheckButton)> = Vec::new();
+    let mut rows: Vec<(Pickable, gtk::CheckButton, adw::ActionRow)> = Vec::new();
     let mut leader: Option<gtk::CheckButton> = None;
-    for (jid, name) in &people {
+    for person in people {
         let check = gtk::CheckButton::new();
         if !multiple {
             match &leader {
@@ -89,20 +88,25 @@ pub(crate) async fn pick_contacts(ui: &Rc<Ui>, heading: &str, ok: &str, multiple
                 None => leader = Some(check.clone()),
             }
         }
-        let row = adw::ActionRow::builder().title(glib::markup_escape_text(name).as_str()).subtitle(jid).activatable_widget(&check).build();
+        let row = adw::ActionRow::builder()
+            .title(glib::markup_escape_text(&person.contact.name).as_str())
+            .subtitle(&person.contact.number)
+            .activatable_widget(&check)
+            .visible(person.added)
+            .build();
         row.add_prefix(&check);
-        row.set_widget_name(&name.to_lowercase());
         list.append(&row);
-        checks.push((jid.clone(), check));
+        rows.push((person, check, row));
     }
+    let rows = Rc::new(rows);
+    // Without a search, those the user added; the others only when looked for,
+    // or picked already.
     search.connect_search_changed(glib::clone!(
-        #[strong] list,
+        #[strong] rows,
         move |s| {
-            let q = s.text().to_lowercase();
-            let mut child = list.first_child();
-            while let Some(c) = child {
-                c.set_visible(q.is_empty() || c.widget_name().contains(&q));
-                child = c.next_sibling();
+            let query = s.text().trim().to_lowercase();
+            for (person, check, row) in rows.iter() {
+                row.set_visible(if query.is_empty() { person.added || check.is_active() } else { person.contact.matches(&query) });
             }
         }
     ));
@@ -114,8 +118,34 @@ pub(crate) async fn pick_contacts(ui: &Rc<Ui>, heading: &str, ok: &str, multiple
     if dialog.choose_future(Some(&ui.window)).await != "ok" {
         return None;
     }
-    let chosen: Vec<String> = checks.into_iter().filter(|(_, c)| c.is_active()).map(|(j, _)| j).collect();
+    let chosen: Vec<String> = rows.iter().filter(|(_, c, _)| c.is_active()).map(|(p, _, _)| p.contact.jid.clone()).collect();
     (!chosen.is_empty()).then_some(chosen)
+}
+
+/// Someone who can be picked from a list.
+struct Pickable {
+    contact: kit_core::SavedContact,
+    /// Saved by the user; others are known from groups or chats only.
+    added: bool,
+}
+
+/// Everybody who can be picked and has a name or a number, by name; never by an
+/// internal address.
+fn pickable(store: &kit_core::store::Store) -> Vec<Pickable> {
+    let mut people: Vec<Pickable> =
+        store.saved_contacts().unwrap_or_default().into_iter().map(|contact| Pickable { contact, added: true }).collect();
+    let mut seen: std::collections::HashSet<String> = people.iter().map(|p| p.contact.jid.clone()).collect();
+    let names = store.names().ok();
+    let chats = store.chats().unwrap_or_default().into_iter().filter(|c| c.kind == ChatKind::Direct).map(|c| c.jid);
+    for jid in store.contacts().unwrap_or_default().into_iter().map(|(jid, _)| jid).chain(chats) {
+        let jid = store.person(&jid);
+        let Some(name) = names.as_ref().and_then(|n| n.known_name(&jid)).filter(|_| seen.insert(jid.clone())) else { continue };
+        let number = store.phone_number(&jid).filter(|n| *n != name).unwrap_or_default();
+        people.push(Pickable { contact: kit_core::SavedContact { jid, name, number }, added: false });
+    }
+    people.retain(|p| !store.is_me(&p.contact.jid));
+    people.sort_by_cached_key(|p| p.contact.name.to_lowercase());
+    people
 }
 
 // ------------------------------------------------------------ new things
@@ -1562,7 +1592,7 @@ pub fn starred_messages(ui: &Rc<Ui>) {
     list.add_css_class("boxed-list");
     for m in &messages {
         let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(&util::one_line(&m.content.preview())).as_str())
+            .title(glib::markup_escape_text(&util::one_line(&m.preview())).as_str())
             .title_lines(2)
             .subtitle(format!("{} · {}", ui.backend.store().display_name(&m.key.chat), util::format_time(m.timestamp)))
             .activatable(true)
@@ -1607,7 +1637,8 @@ pub fn chat_info(ui: &Rc<Ui>, jid: &str) {
 pub(crate) fn add_group_sections(ui: &Rc<Ui>, page: &adw::PreferencesPage, info: &kit_core::GroupInfo) {
     let store = ui.backend.store();
     let is_me = |jid: &str| store.is_me(jid);
-    let i_am_admin = info.participants.iter().any(|p| p.admin && is_me(&p.jid));
+    let change = ui.backend.groups().is_some_and(|g| g.can_change_groups());
+    let i_am_admin = change && info.participants.iter().any(|p| p.admin && is_me(&p.jid));
 
     // You, then the admins (owner first), contacts, people with a name of
     // their own, and last those known only by their number; by name within each.
@@ -1652,10 +1683,12 @@ pub(crate) fn add_group_sections(ui: &Rc<Ui>, page: &adw::PreferencesPage, info:
     let reset_link = adw::ButtonRow::builder().title(fl!("reset-invite-link")).build();
     invite.add(&get_link);
     invite.add(&reset_link);
+    invite.set_visible(change);
     page.add(&invite);
 
     let members = adw::PreferencesGroup::builder().title(fl!("member-count", count = info.participants.len())).build();
     let add_members = adw::ButtonRow::builder().title(fl!("add-members")).start_icon_name("list-add-symbolic").build();
+    add_members.set_visible(change);
     members.add(&add_members);
     for (r, p) in participants {
         let me = r == 0;
@@ -1710,12 +1743,14 @@ pub(crate) fn add_group_sections(ui: &Rc<Ui>, page: &adw::PreferencesPage, info:
         members.add(&row);
     }
     page.add(&members);
+    about.set_visible(change);
     page.add(&about);
 
     let danger = adw::PreferencesGroup::new();
     let leave = adw::ButtonRow::builder().title(fl!("exit-group")).build();
     leave.add_css_class("destructive-action");
     danger.add(&leave);
+    danger.set_visible(change);
     page.add(&danger);
 
     let jid = info.jid.clone();

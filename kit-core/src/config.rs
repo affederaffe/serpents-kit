@@ -63,6 +63,8 @@ pub struct PrivacyConfig {
     pub notifications: bool,
     /// Show what messages say in them, not only that there are some.
     pub notification_text: bool,
+    /// Go on without a window when it is closed, so that messages still arrive.
+    pub background: bool,
     /// Switches only one app has, by a name of its own ([`Self::extra`]).
     #[serde(flatten)]
     pub extra: BTreeMap<String, bool>,
@@ -84,6 +86,7 @@ impl Default for PrivacyConfig {
             history_sync: true,
             notifications: true,
             notification_text: true,
+            background: false,
             extra: BTreeMap::new(),
         }
     }
@@ -162,7 +165,7 @@ mod tests {
         let saved = r#"{ "announce_online": false, "send_typing": false }"#;
         let config: PrivacyConfig = serde_json::from_str(saved).unwrap();
         assert!(!config.announce_online && !config.send_typing);
-        assert!(config.notifications && config.notification_text && config.send_read_receipts);
+        assert!(config.notifications && config.notification_text && config.send_read_receipts && !config.background);
     }
 
     #[test]

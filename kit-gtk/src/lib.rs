@@ -11,6 +11,7 @@ mod i18n;
 mod chat_view;
 mod image_view;
 mod lightbox;
+mod loose;
 mod notify;
 mod media_view;
 mod player;
@@ -18,10 +19,13 @@ mod dialogs;
 mod prefs;
 mod qr_code;
 mod recorder;
+mod reply;
+mod safety;
 mod sidebar;
 mod status_view;
 mod style_switch;
 mod stickers;
+mod sync_card;
 mod themes;
 #[cfg(feature = "transcription")]
 mod transcribe;
@@ -125,21 +129,73 @@ pub struct Ui {
     pub notifier: notify::Notifier,
     pub themes: themes::Themes,
     pub density: Cell<kit_core::Density>,
+    /// Go on without the window when it is closed.
+    pub background: Cell<bool>,
+    /// Says that the connection is lost, unless it is back by then.
+    offline_notice: RefCell<Option<glib::SourceId>>,
 }
 
 pub struct Login {
     pub page: gtk::Box,
     pub qr: qr_code::QrCode,
+    /// Over the code once it was scanned.
+    pub busy: adw::Spinner,
+    /// The other way to link.
+    pub by_number: gtk::Box,
     pub status: gtk::Label,
     pub code_label: gtk::Label,
 }
 
+impl Login {
+    /// The code was scanned: it is of no use any more, and something happens.
+    fn set_busy(&self, busy: bool) {
+        self.busy.set_visible(busy);
+        self.by_number.set_sensitive(!busy);
+        self.qr.set_opacity(if busy { 0.12 } else { 1.0 });
+    }
+}
+
+/// How long the connection may be gone before the user hears of it.
+const OFFLINE_AFTER: std::time::Duration = std::time::Duration::from_secs(4);
+
 impl Ui {
     /// After a logout: the login page, waiting for the new session's QR code.
     pub fn show_relink(&self) {
+        self.connection_is_settled();
         self.root.set_visible_child_name("login");
         self.login.qr.set_code(None);
+        self.login.set_busy(false);
         self.login.status.set_label(&fl!("logged-out-relinking", app = crate::app_name()));
+    }
+
+    /// The connection broke off. Often it is back at once; and when this device
+    /// is unlinked, that is how it begins: neither is worth a word.
+    fn connection_lost(self: &Rc<Self>) {
+        self.connection_is_settled();
+        let notice = glib::timeout_add_local_once(OFFLINE_AFTER, glib::clone!(
+            #[weak(rename_to = ui)] self,
+            move || {
+                ui.offline_notice.take();
+                ui.toast(fl!("disconnected-reconnecting", service = crate::service_name()));
+            }
+        ));
+        self.offline_notice.replace(Some(notice));
+    }
+
+    /// Connected again, or not linked any more.
+    fn connection_is_settled(&self) {
+        if let Some(notice) = self.offline_notice.take() {
+            notice.remove();
+        }
+    }
+
+    /// Ends the app, also if it goes on without its window.
+    pub fn quit(self: &Rc<Self>) {
+        self.background.set(false);
+        self.window.close();
+        if let Some(app) = gtk::gio::Application::default() {
+            app.quit();
+        }
     }
 
     pub fn toast(&self, text: impl AsRef<str>) {
@@ -255,23 +311,28 @@ impl Ui {
                 log::info!("pairing QR code received ({} chars, valid {valid_secs}s)", code.len());
                 self.root.set_visible_child_name("login");
                 self.login.qr.set_code(Some(&code));
+                self.login.set_busy(false);
                 self.login.status.set_label(&(crate::app().texts.scan_hint)());
             }
             Event::PairSuccess => {
                 self.login.status.set_label(&fl!("linked-setting-up"));
+                self.login.set_busy(true);
+                self.sidebar.sync.reset();
                 // Its messages are gone, and come anew.
                 self.chat.close(self);
             }
             Event::Connected { own_jid, push_name } => {
+                self.connection_is_settled();
                 *self.own_jid.borrow_mut() = Some(own_jid);
                 if !push_name.is_empty() {
                     prefs::own_name_changed(self, &push_name);
                 }
                 self.root.set_visible_child_name("main");
+                self.login.set_busy(false);
                 self.sidebar.reload(self);
             }
             Event::OwnNameChanged { name } => prefs::own_name_changed(self, &name),
-            Event::Disconnected => self.toast(fl!("disconnected-reconnecting", service = crate::service_name())),
+            Event::Disconnected => self.connection_lost(),
             Event::LoggedOut { reason } => {
                 log::info!("logged out: {reason}");
                 self.show_relink();
@@ -319,9 +380,7 @@ impl Ui {
             Event::CallsChanged => self.sidebar.render_calls(self),
             Event::ListsChanged => self.sidebar.reload_lists(self),
             Event::HistoryLoaded { chat, end } => self.chat.history_loaded(self, &chat, end),
-            Event::HistorySyncProgress(p) => {
-                self.login.status.set_label(&fl!("loading-chats-progress", percent = p));
-            }
+            Event::HistorySync { messages, percent, done } => self.sidebar.sync.show(messages, percent, done),
             Event::Error(e) => self.error(&e),
         }
     }
@@ -341,6 +400,9 @@ fn build_login(backend: &Arc<dyn Backend>) -> Login {
     title.set_wrap(true);
     title.set_justify(gtk::Justification::Center);
     let qr = qr_code::QrCode::new();
+    let busy = adw::Spinner::builder().width_request(96).height_request(96).halign(gtk::Align::Center).valign(gtk::Align::Center).visible(false).build();
+    let code = gtk::Overlay::builder().child(&qr).build();
+    code.add_overlay(&busy);
     let status = gtk::Label::new(Some(&fl!("connecting")));
     status.set_wrap(true);
     status.set_max_width_chars(48);
@@ -364,7 +426,7 @@ fn build_login(backend: &Arc<dyn Backend>) -> Login {
     privacy.add_css_class("caption");
     privacy.add_css_class("dim-label");
 
-    for w in [title.upcast_ref::<gtk::Widget>(), qr.upcast_ref(), status.upcast_ref(), phone_row.upcast_ref(), code_label.upcast_ref(), privacy.upcast_ref()] {
+    for w in [title.upcast_ref::<gtk::Widget>(), code.upcast_ref(), status.upcast_ref(), phone_row.upcast_ref(), code_label.upcast_ref(), privacy.upcast_ref()] {
         page.append(w);
     }
 
@@ -389,7 +451,7 @@ fn build_login(backend: &Arc<dyn Backend>) -> Login {
         }
     ));
 
-    Login { page, qr, status, code_label }
+    Login { page, qr, busy, by_number: phone_row, status, code_label }
 }
 
 fn build_ui(app: &adw::Application) {
@@ -405,6 +467,7 @@ fn build_ui(app: &adw::Application) {
     let notifier = notify::Notifier::new(app, &config.privacy);
     let themes = themes::Themes::new(&config);
     let density = config.appearance.density;
+    let background = config.privacy.background;
     style_switch::apply(config.appearance.style);
     let linked = (crate::app().linked)(&config);
     let (backend, events) = match (crate::app().start)(config) {
@@ -466,6 +529,13 @@ fn build_ui(app: &adw::Application) {
     let chat = chat_view::ChatView::new(&*backend);
     split.set_sidebar(Some(&adw::NavigationPage::new(&sidebar.root, app_name())));
     split.set_content(Some(&chat.page));
+    // As narrow as on a phone: only one breakpoint applies at a time, the last.
+    let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(adw::BreakpointConditionLengthType::MaxWidth, 460.0, adw::LengthUnit::Sp));
+    narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+    for part in &chat.roomy {
+        narrow.add_setter(part, "visible", Some(&false.to_value()));
+    }
+    main.add_breakpoint(narrow);
 
     let ui = Rc::new(Ui {
         window: window.clone(),
@@ -485,6 +555,8 @@ fn build_ui(app: &adw::Application) {
         notifier,
         themes,
         density: Cell::new(density),
+        background: Cell::new(background),
+        offline_notice: RefCell::new(None),
     });
     density::apply(&ui.window, density);
     ui.themes.connect(&ui);
@@ -538,14 +610,30 @@ fn build_ui(app: &adw::Application) {
     // Drafts are saved when leaving a chat; closing the app leaves the open one.
     window.connect_close_request(glib::clone!(
         #[strong] ui,
-        move |_| {
+        move |window| {
             ui.chat.save_draft_on_quit(&ui);
+            if ui.background.get() {
+                // Starting the app again, or a notification, shows it again.
+                window.set_visible(false);
+                return glib::Propagation::Stop;
+            }
             ui.notifier.withdraw_all();
             glib::Propagation::Proceed
         }
     ));
     window.set_icon_name(Some(crate::app().id));
     window.present();
+    // Asked to end, as when the user logs out.
+    for signal in [2, 15] {
+        glib_unix::unix_signal_add_local(signal, glib::clone!(
+            #[weak] ui,
+            #[upgrade_or] glib::ControlFlow::Break,
+            move || {
+                ui.quit();
+                glib::ControlFlow::Continue
+            }
+        ));
+    }
 }
 
 /// An application menu action.
@@ -554,7 +642,8 @@ type UiAction = fn(&Rc<Ui>);
 type TargetAction = fn(&Rc<Ui>, &str);
 
 fn install_actions(app: &adw::Application, ui: &Rc<Ui>) {
-    let actions: [(&str, UiAction); 13] = [
+    let actions: [(&str, UiAction); 14] = [
+        ("quit", |ui| ui.quit()),
         ("search", sidebar::search),
         ("lists", dialogs::manage_lists),
         ("post-media-status", dialogs::post_media_status),
@@ -578,7 +667,8 @@ fn install_actions(app: &adw::Application, ui: &Rc<Ui>) {
         app.add_action(&action);
     }
     // What notifications lead to; their target is a chat or a call.
-    let targeted: [(&str, TargetAction); 5] = [
+    let targeted: [(&str, TargetAction); 6] = [
+        ("reply", reply::open),
         ("open-chat", |ui, jid| {
             ui.window.present();
             ui.chat.open(ui, jid);
@@ -637,6 +727,7 @@ fn install_actions(app: &adw::Application, ui: &Rc<Ui>) {
     app.add_action(&about);
     app.set_accels_for_action("app.new-chat", &["<Control>n"]);
     app.set_accels_for_action("app.search", &["<Control>f"]);
+    app.set_accels_for_action("app.quit", &["<Control>q"]);
     app.set_accels_for_action("app.preferences", &["<Control>comma"]);
 }
 

@@ -32,7 +32,8 @@ pub enum PeerVideo {
 pub enum Event {
     /// Render this as a QR code; it rotates roughly every 20 seconds.
     QrCode { code: String, valid_secs: u64 },
-    /// The phone accepted the link; the session is being set up.
+    /// The code was scanned and the phone accepted the link; the session is being
+    /// set up. If that fails, another [`Event::QrCode`] follows.
     PairSuccess,
     Connected { own_jid: String, push_name: String },
     /// Our profile name changed (on the phone, or set here).
@@ -78,7 +79,9 @@ pub enum Event {
     ListsChanged,
     /// The phone answered a request for older messages of `chat` (or pushed some).
     HistoryLoaded { chat: String, end: HistoryEnd },
-    HistorySyncProgress(u32),
+    /// The first sync after linking goes on: `messages` came by now, all in all;
+    /// `percent` of it is done, if that is known.
+    HistorySync { messages: u64, percent: Option<u32>, done: bool },
     /// A non-fatal error worth a toast.
     Error(Error),
 }

@@ -77,7 +77,10 @@ start-failed = { $app } could not start
 logged-out-relinking = Logged out. Preparing a new code to link { $app } again…
 linked-setting-up = Linked. Setting up encryption…
 disconnected-reconnecting = Connection to { $service } lost. Reconnecting…
-loading-chats-progress = Loading your chats… { $percent }%
+syncing-messages = Syncing messages: { $count ->
+    [one] { $count } message
+   *[other] { $count } messages
+}
 link-title = Link { $app } to your { $service } account
 connecting = Connecting…
 phone-number-placeholder = Phone number with country code
@@ -287,6 +290,18 @@ recording-too-short = Too short. Record for at least a second.
 timer-days = { $count ->
     [one] { $count } day
    *[other] { $count } days
+}
+timer-hours = { $count ->
+    [one] { $count } hour
+   *[other] { $count } hours
+}
+timer-minutes = { $count ->
+    [one] { $count } minute
+   *[other] { $count } minutes
+}
+timer-seconds = { $count ->
+    [one] { $count } second
+   *[other] { $count } seconds
 }
 new-chat-body = Phone number with country code, or @username.
 open = Open
@@ -594,6 +609,8 @@ show-notifications = Show notifications
 show-notifications-subtitle = For calls, and for messages in chats that are not muted or archived
 show-message-text = Show message text
 show-message-text-subtitle = Turn this off if others can see your screen
+run-in-background = Keep running when the window is closed
+run-in-background-subtitle = Messages still arrive and are announced. To end the app: main menu → Quit.
 new-messages = New messages
 new-messages-count = { $messages ->
     [one] New message
@@ -604,6 +621,9 @@ new-messages-in-chats = { $messages } new messages in { $chats } chats
 # A message in a group, with its author
 notification-group-line = { $name }: { $text }
 mark-as-read = Mark as read
+quit = Quit
+reply-to = Reply to { $name }
+background-refused = The desktop does not allow { $app } to keep running. You can change this in its settings, under Apps.
 
 ## Themes
 appearance = Appearance
@@ -711,6 +731,8 @@ transcription-model-missing = Not downloaded
 transcription-remove-models = Remove downloaded models ({ $size })
 transcription-remove-other-models = Remove other downloaded models ({ $size })
 transcription-delete-model = Delete the model
+transcription-delete-shared = Delete the model for all apps?
+transcription-delete-shared-body = Another messenger on this computer uses it, too, and could not transcribe voice notes until it is downloaded again.
 transcription-note-whisper-tiny = fastest, least accurate
 transcription-note-whisper-base = very fast, rough
 transcription-note-whisper-small = fast, good for English
@@ -730,3 +752,15 @@ transcription-failed = { $app } couldn’t transcribe this message.
 transcription-model-broken = The speech model is damaged. Download it again.
 transcription-unreadable = This voice message is damaged.
 transcription-empty = No speech recognised
+
+## safety.rs
+safety-number = Safety number
+safety-number-verified = Verified
+safety-number-not-verified = Not verified
+safety-number-switch = You compared it, and it is the same.
+safety-number-body = Compare this with { $name }: read the digits to each other, or let them scan the code with { $service } on their phone. If both are the same, nobody else can read or change your messages.
+
+## Requests from strangers (chat_view.rs)
+request-accept = Accept
+request-person = { $name } wants to write to you. They won’t know that you have read this until you accept.
+request-group = You were added to “{ $name }”. Its members won’t know that you have read this until you accept.

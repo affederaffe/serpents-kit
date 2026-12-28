@@ -79,6 +79,14 @@ impl Composer {
                 adj.set_value(0.0);
             }
         });
+        // A text view knows how tall its first line is only once it was drawn,
+        // and does not say so by itself.
+        view.connect_map(|view| {
+            glib::idle_add_local_once(glib::clone!(
+                #[weak] view,
+                move || view.queue_resize()
+            ));
+        });
         Self { root, view }
     }
 

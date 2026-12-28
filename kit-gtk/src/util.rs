@@ -1,5 +1,6 @@
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
+use kit_core::{StyledRange, TextStyle};
 use crate::i18n::fl;
 
 /// Opens `menu` at the pointer on right-click or long-press of `anchor`.
@@ -290,52 +291,92 @@ fn draw_ticks(cr: &gtk::cairo::Context, color: gtk::gdk::RGBA, width: i32, heigh
     let _ = cr.stroke();
 }
 
-/// Pango markup for message text with every web address (with or without
-/// `https://`) and e-mail address made clickable; everything else escaped.
-/// The text a label shows from it is exactly `text`.
-pub fn linkify(text: &str) -> String {
+/// Where a link leads that shows hidden text.
+pub const SPOILER: &str = "spoiler:";
+
+/// Pango markup for message text in its styles, with every web address (with or
+/// without `https://`) and e-mail address made clickable, and how long the text
+/// is that a label shows from it: exactly `text`, but hidden parts unreadable
+/// (and a link to [`SPOILER`]) unless `revealed`.
+pub fn message_markup(text: &str, styles: &[StyledRange], revealed: bool) -> (String, usize) {
     let mut finder = linkify::LinkFinder::new();
     finder.url_must_have_scheme(false);
+    // Ranges from elsewhere: none that ends within a letter.
+    let good = |s: &&StyledRange| s.start < s.end && text.is_char_boundary(s.start) && text.is_char_boundary(s.end);
+    let styles: Vec<&StyledRange> = styles.iter().filter(good).collect();
     let mut out = String::with_capacity(text.len() + 16);
+    let mut shown = 0;
     for span in finder.spans(text) {
-        let t = span.as_str();
         let href = match span.kind() {
-            Some(linkify::LinkKind::Url) if t.contains("://") => t.to_string(),
-            Some(linkify::LinkKind::Url) => format!("https://{t}"),
-            Some(linkify::LinkKind::Email) => format!("mailto:{t}"),
-            _ => {
-                out.push_str(&glib::markup_escape_text(t));
-                continue;
-            }
+            Some(linkify::LinkKind::Url) if span.as_str().contains("://") => Some(span.as_str().to_string()),
+            Some(linkify::LinkKind::Url) => Some(format!("https://{}", span.as_str())),
+            Some(linkify::LinkKind::Email) => Some(format!("mailto:{}", span.as_str())),
+            _ => None,
         };
-        out.push_str(&format!("<a href=\"{}\">{}</a>", glib::markup_escape_text(&href), glib::markup_escape_text(t)));
+        // Pieces in which every letter has the same styles.
+        let mut cuts: Vec<usize> = styles.iter().flat_map(|s| [s.start, s.end]).filter(|c| (span.start() + 1..span.end()).contains(c)).collect();
+        cuts.extend([span.start(), span.end()]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        for piece in cuts.windows(2) {
+            let (start, end) = (piece[0], piece[1]);
+            let has = |style| styles.iter().any(|s| s.style == style && s.start <= start && end <= s.end);
+            let hidden = has(TextStyle::Spoiler) && !revealed;
+            let t = if hidden { kit_core::without_spoilers(&text[start..end], &[StyledRange { start: 0, end: end - start, style: TextStyle::Spoiler }]) } else { text[start..end].to_string() };
+            shown += t.len();
+            let mut t = glib::markup_escape_text(&t).to_string();
+            for (style, tag) in [(TextStyle::Bold, "b"), (TextStyle::Italic, "i"), (TextStyle::Strikethrough, "s"), (TextStyle::Monospace, "tt")] {
+                if has(style) {
+                    t = format!("<{tag}>{t}</{tag}>");
+                }
+            }
+            // Not where a hidden link leads either.
+            let href = if hidden { Some(SPOILER) } else { href.as_deref() };
+            out += &match href {
+                Some(href) => format!("<a href=\"{}\">{t}</a>", glib::markup_escape_text(href)),
+                None => t,
+            };
+        }
     }
-    out
+    (out, shown)
 }
 
-/// `child` at exactly `width` × `height`. A `GtkPicture` asks for its picture's
-/// own size (a screenshot: 1600 px wide), and a size request only sets the
-/// least it gets: the message bubble would grow to the picture's width.
+/// `child` at `width` × `height`, or less wide in a narrow window. A `GtkPicture`
+/// asks for its picture's own size (a screenshot: 1600 px wide), and a size request
+/// only sets the least it gets: the message bubble would grow to the picture's width.
 pub fn fixed_size(child: &impl IsA<gtk::Widget>, width: i32, height: i32) -> gtk::Widget {
-    child.set_size_request(width, height);
-    let tall = adw::Clamp::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .maximum_size(height)
-        .tightening_threshold(height)
-        .child(child)
-        .build();
-    adw::Clamp::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .maximum_size(width)
-        .tightening_threshold(width)
-        .child(&tall)
-        .build()
-        .upcast()
+    crate::loose::Loose::shrink(child, width, height).upcast()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{found_in, linkify, mute_choices};
+    use super::{found_in, message_markup, mute_choices};
+    use kit_core::{StyledRange, TextStyle};
+
+    fn linkify(text: &str) -> String {
+        let (markup, shown) = message_markup(text, &[], false);
+        assert_eq!(shown, text.len());
+        markup
+    }
+
+    #[test]
+    fn styles_and_hidden_text() {
+        let range = |start, end, style| StyledRange { start, end, style };
+        let styled = |t, s: &[StyledRange]| message_markup(t, s, false).0;
+        // Overlapping, and around a link.
+        assert_eq!(
+            styled("a <b> c", &[range(0, 5, TextStyle::Bold), range(2, 7, TextStyle::Italic)]),
+            "<b>a </b><i><b>&lt;b&gt;</b></i><i> c</i>"
+        );
+        assert_eq!(styled("at x.org", &[range(3, 4, TextStyle::Monospace)]), "at <a href=\"https://x.org\"><tt>x</tt></a><a href=\"https://x.org\">.org</a>");
+        let hidden = [range(3, 11, TextStyle::Spoiler)];
+        let (markup, shown) = message_markup("By é x.org!", &hidden, false);
+        assert_eq!(markup, "By <a href=\"spoiler:\">▒ </a><a href=\"spoiler:\">▒▒▒▒▒</a>!");
+        assert_eq!(shown, "By ▒ ▒▒▒▒▒!".len());
+        assert!(message_markup("By é x.org!", &hidden, true).0.contains("https://x.org"));
+        // In the middle of a letter, or beyond the end.
+        assert_eq!(styled("é", &[range(0, 1, TextStyle::Bold), range(0, 9, TextStyle::Bold)]), "é");
+    }
 
     #[test]
     fn found_text_is_bold() {

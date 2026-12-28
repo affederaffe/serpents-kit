@@ -9,7 +9,7 @@ use gtk::{gio, glib};
 use kit_core::backend::{Backend, Supported};
 use kit_core::media::AttachKind;
 use kit_core::info::ME;
-use kit_core::{ChatActivity, ChatKind, ChatMessage, Content, MsgKey, PinDuration};
+use kit_core::{ChatActivity, ChatKind, ChatMessage, Content, MsgKey, PinDuration, StyledRange};
 
 use crate::composer::Composer;
 use crate::{Ui, dialogs, recorder::Recorder, util};
@@ -82,6 +82,9 @@ pub struct ChatView {
     call_button: gtk::Button,
     video_button: gtk::Button,
     info_button: gtk::Button,
+    /// In the title bar only where there is room: the avatar, and the button to the
+    /// chat's info, which is in the menu, too.
+    pub roomy: [gtk::Box; 2],
     menu_button: gtk::MenuButton,
     stack: gtk::Stack,
     /// The message list's model; [`ChatView::view`] builds widgets only for visible rows.
@@ -94,6 +97,8 @@ pub struct ChatView {
     entry: Composer,
     record: gtk::ToggleButton,
     composer: gtk::Box,
+    /// In place of the composer while a stranger's request is open.
+    request: Request,
     sticker_button: gtk::MenuButton,
     /// Message id → its model item, for updates in place.
     rows: RefCell<HashMap<String, glib::BoxedAnyObject>>,
@@ -146,6 +151,85 @@ pub struct ChatView {
     sender_labels: RefCell<HashMap<String, (String, Option<String>)>>,
 }
 
+/// Someone unknown wrote: talk to them, or not?
+struct Request {
+    root: gtk::Box,
+    text: gtk::Label,
+    accept: gtk::Button,
+    delete: gtk::Button,
+    block: gtk::Button,
+}
+
+impl Request {
+    fn new() -> Self {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        root.set_margin_start(18);
+        root.set_margin_end(18);
+        root.set_margin_top(12);
+        root.set_margin_bottom(18);
+        root.set_visible(false);
+        let text = gtk::Label::new(None);
+        text.set_wrap(true);
+        text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        text.set_justify(gtk::Justification::Center);
+        text.set_max_width_chars(60);
+        root.append(&text);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        row.set_halign(gtk::Align::Center);
+        let button = |label: String, class: &str| {
+            let b = gtk::Button::with_label(&label);
+            b.add_css_class("pill");
+            b.add_css_class(class);
+            row.append(&b);
+            b
+        };
+        let block = button(fl!("block"), "destructive-action");
+        let delete = button(fl!("delete"), "flat");
+        let accept = button(fl!("request-accept"), "suggested-action");
+        root.append(&row);
+        Self { root, text, accept, delete, block }
+    }
+
+    fn show(&self, visible: bool, name: &str, kind: ChatKind) {
+        self.root.set_visible(visible);
+        if visible {
+            let text = if kind == ChatKind::Group { fl!("request-group", name = name) } else { fl!("request-person", name = name) };
+            self.text.set_label(&text);
+        }
+    }
+
+    fn connect(&self, ui: &Rc<Ui>) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Answer {
+            Accept,
+            Delete,
+            Block,
+        }
+        for (button, answer) in [(&self.accept, Answer::Accept), (&self.delete, Answer::Delete), (&self.block, Answer::Block)] {
+            button.connect_clicked(glib::clone!(
+                #[weak] ui,
+                move |_| {
+                    let Some(chat) = ui.chat.current() else { return };
+                    ui.spawn(glib::clone!(
+                        #[strong(rename_to = backend)] ui.backend,
+                        async move {
+                            let requests = backend.requests().supported()?;
+                            match answer {
+                                Answer::Accept => requests.accept_request(&chat).await,
+                                _ => requests.decline_request(&chat, answer == Answer::Block).await,
+                            }
+                        }
+                    ), move |ui, _| {
+                        if answer != Answer::Accept {
+                            ui.chat.close(ui);
+                        }
+                    });
+                }
+            ));
+        }
+    }
+}
+
 /// Left-aligned chat name with a status line below it (hidden when empty).
 struct ChatTitle {
     root: gtk::Box,
@@ -193,7 +277,10 @@ impl ChatView {
         // Name and status sit left, next to the avatar, not centred.
         header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
         let header_avatar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        header.pack_start(&header_avatar);
+        // A box around it: whether there is something to show is decided within.
+        let roomy = [gtk::Box::default(), gtk::Box::default()];
+        roomy[0].append(&header_avatar);
+        header.pack_start(&roomy[0]);
         header.pack_start(&title.root);
         let call_button = gtk::Button::from_icon_name("call-start-symbolic");
         call_button.set_tooltip_text(Some(&fl!("voice-call")));
@@ -213,7 +300,8 @@ impl ChatView {
             b.set_sensitive(false);
         }
         header.pack_end(&menu_button);
-        header.pack_end(&info_button);
+        roomy[1].append(&info_button);
+        header.pack_end(&roomy[1]);
         header.pack_end(&video_button);
         header.pack_end(&call_button);
 
@@ -308,6 +396,8 @@ impl ChatView {
         let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
         bottom.append(&banner);
         bottom.append(&composer);
+        let request = Request::new();
+        bottom.append(&request.root);
 
         let chat_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         // Scrolled away from the newest message: a floating button jumps back.
@@ -345,7 +435,8 @@ impl ChatView {
         list_area.add_css_class("chat-backdrop");
         list_area.set_child(Some(&scroller));
         list_area.add_overlay(&jump);
-        chat_box.append(&list_area);
+        // Whatever comes: the title bar's buttons stay in the window.
+        chat_box.append(&crate::loose::Loose::cut(&list_area));
         {
             let adj = scroller.vadjustment();
             let update = glib::clone!(
@@ -421,6 +512,7 @@ impl ChatView {
             call_button,
             video_button,
             info_button,
+            roomy,
             menu_button,
             stack,
             model,
@@ -458,6 +550,7 @@ impl ChatView {
             presence_line: RefCell::default(),
             info_line: RefCell::default(),
             title_ui: RefCell::new(None),
+            request,
             view_once: Cell::new(false),
             send,
             names_refreshing: Cell::new(false),
@@ -477,6 +570,7 @@ impl ChatView {
 
     pub fn connect(&self, ui: &Rc<Ui>) {
         self.connect_message_list(ui);
+        self.request.connect(ui);
         crate::stickers::attach_panel(ui, &self.sticker_button);
         self.entry.connect_send(glib::clone!(
             #[strong] ui,
@@ -800,6 +894,9 @@ impl ChatView {
         if chat.ephemeral > 0 {
             subtitle = fl!("disappearing-messages-subtitle", timer = dialogs::timer_label(chat.ephemeral));
         }
+        let request = chat.request && ui.backend.requests().is_some();
+        self.composer.set_visible(!request);
+        self.request.show(request, &name, chat.kind);
         self.info_line.replace(subtitle);
         self.title_ui.replace(Some(Rc::downgrade(ui)));
         self.update_subtitle();
@@ -1453,7 +1550,7 @@ impl ChatView {
             return l.clone();
         }
         let store = ui.backend.store();
-        let push = (store.saved_name(sender).is_none() && store.phone_number(sender).is_some())
+        let push = (!kit_core::service::get().trusts_own_names() && store.saved_name(sender).is_none() && store.phone_number(sender).is_some())
             .then(|| store.push_name(sender))
             .flatten();
         let label = (store.display_name(sender), push);
@@ -2083,7 +2180,9 @@ fn message_row(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
     }
     let reacts = !m.revoked
         && !matches!(m.content, Content::System { .. } | Content::Notice { .. } | Content::Unsupported { .. } | Content::Call { .. });
-    let react = menu.map(|menu| message_actions(ui, m, reacts, menu));
+    // In a narrow window the message has all the room; its menu opens with a right
+    // click, too.
+    let react = menu.map(|menu| crate::loose::Loose::hide(&message_actions(ui, m, reacts, menu)));
     let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     // The row's height comes from the bubble's width-for-height: keep that
@@ -2164,7 +2263,7 @@ fn older_row(ui: &Rc<Ui>, state: PhoneHistory) -> gtk::Widget {
     row.set_margin_top(10);
     row.set_margin_bottom(6);
     let note = |text: &str| {
-        let l = gtk::Label::new(Some(text));
+        let l = gtk::Label::builder().label(text).wrap(true).justify(gtk::Justification::Center).build();
         l.add_css_class("dim-label");
         l
     };
@@ -2300,7 +2399,7 @@ fn message_actions(ui: &Rc<Ui>, m: &ChatMessage, reacts: bool, menu: gio::Menu) 
     let reply = gtk::Button::from_icon_name("mail-reply-sender-symbolic");
     reply.set_tooltip_text(Some(&fl!("reply")));
     util::tint(&reply, "blue");
-    let (weak, preview) = (Rc::downgrade(ui), m.content.preview());
+    let (weak, preview) = (Rc::downgrade(ui), m.preview());
     reply.connect_clicked(glib::clone!(
         #[strong(rename_to = key)] m.key,
         move |_| {
@@ -2503,10 +2602,29 @@ fn reaction_chip(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::MenuButton {
     chip
 }
 
+/// Calls `show` when hidden text in the label is clicked.
+fn on_reveal(label: &gtk::Label, show: impl Fn(&gtk::Label) + 'static) {
+    let show = Rc::new(show);
+    label.connect_activate_link(move |label, uri| {
+        if uri != util::SPOILER {
+            return glib::Propagation::Proceed;
+        }
+        // Later: the label is still busy with the link that goes away.
+        glib::idle_add_local_once(glib::clone!(
+            #[strong] show,
+            #[weak] label,
+            move || show(&label)
+        ));
+        glib::Propagation::Stop
+    });
+}
+
 /// A message's text, with clickable links.
-fn message_text(t: &str) -> gtk::Label {
+fn message_text(t: &str, styles: &[StyledRange]) -> gtk::Label {
     let l = gtk::Label::new(None);
-    l.set_markup(&util::linkify(t));
+    l.set_markup(&util::message_markup(t, styles, false).0);
+    let (text, styles) = (t.to_string(), styles.to_vec());
+    on_reveal(&l, move |l| l.set_markup(&util::message_markup(&text, &styles, true).0));
     l.set_wrap(true);
     l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     l.set_xalign(0.0);
@@ -2519,12 +2637,16 @@ fn message_text(t: &str) -> gtk::Label {
 /// corner, as WhatsApp lays it out: an invisible gap as wide as the time ends
 /// the text. If the gap fits on the last line, the time sits beside it there;
 /// if not, the gap wraps to a line of its own and the time stands below.
-fn text_with_time(t: &str, footer: &gtk::Box) -> gtk::Widget {
-    let label = message_text(t);
+fn text_with_time(t: &str, styles: &[StyledRange], footer: &gtk::Box) -> gtk::Widget {
+    let label = message_text(t, styles);
     // A space (where the gap may wrap) and an object character drawn as an
     // empty box of the time's width.
-    label.set_markup(&format!("{} \u{FFFC}", util::linkify(t)));
-    let gap_at = (t.len() + 1) as u32;
+    let with_gap = |t: &str, styles: &[StyledRange], revealed| {
+        let (markup, shown) = util::message_markup(t, styles, revealed);
+        (format!("{markup} \u{FFFC}"), (shown + 1) as u32)
+    };
+    let (markup, gap_at) = with_gap(t, styles, false);
+    label.set_markup(&markup);
     // Until the time is laid out: its text measured in the label's font.
     let mut estimate = 8;
     let mut child = footer.first_child();
@@ -2536,18 +2658,29 @@ fn text_with_time(t: &str, footer: &gtk::Box) -> gtk::Widget {
     }
     set_time_gap(&label, gap_at, estimate);
     // Then its exact width.
-    let (weak_label, last) = (label.downgrade(), Cell::new(estimate));
-    footer.add_tick_callback(move |footer, _| {
-        let width = footer.width();
-        if width <= 0 {
-            return glib::ControlFlow::Continue;
+    let (weak_label, last) = (label.downgrade(), Rc::new(Cell::new((gap_at, estimate))));
+    footer.add_tick_callback(glib::clone!(
+        #[strong] last,
+        move |footer, _| {
+            let width = footer.width();
+            if width <= 0 {
+                return glib::ControlFlow::Continue;
+            }
+            let (at, before) = last.replace((last.get().0, width + 6));
+            if let Some(label) = weak_label.upgrade()
+                && before != width + 6
+            {
+                set_time_gap(&label, at, width + 6);
+            }
+            glib::ControlFlow::Break
         }
-        if let Some(label) = weak_label.upgrade()
-            && last.replace(width + 6) != width + 6
-        {
-            set_time_gap(&label, gap_at, width + 6);
-        }
-        glib::ControlFlow::Break
+    ));
+    let (text, styles) = (t.to_string(), styles.to_vec());
+    on_reveal(&label, move |label| {
+        let (markup, at) = with_gap(&text, &styles, true);
+        label.set_markup(&markup);
+        last.set((at, last.get().1));
+        set_time_gap(label, at, last.get().1);
     });
 
     let overlay = gtk::Overlay::new();
@@ -2665,12 +2798,12 @@ pub fn info_text(ui: &Ui, chat: &str, info: &kit_core::info::Info) -> String {
 
 /// The message body, and whether `footer` (the time) was placed inside it.
 fn content_widget(ui: &Rc<Ui>, m: &ChatMessage, footer: &gtk::Box) -> (gtk::Widget, bool) {
-    let text_label = |t: &str| message_text(t).upcast::<gtk::Widget>();
+    let text_label = |t: &str| message_text(t, &m.styles).upcast::<gtk::Widget>();
     // For text the message ends with: the time joins it.
     let placed = Cell::new(false);
     let last_text = |t: &str| {
         placed.set(true);
-        text_with_time(t, footer)
+        text_with_time(t, &m.styles, footer)
     };
     let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
     match &m.content {
@@ -2943,7 +3076,7 @@ fn view_once_note(ui: &Rc<Ui>, m: &ChatMessage, column: &gtk::Box) -> bool {
     let icon = view_once_icon(state == Opened);
     icon.set_valign(gtk::Align::Start);
     line.append(&icon);
-    let label = message_text(&text);
+    let label = message_text(&text, &[]);
     label.add_css_class("dim-label");
     if state == Opened {
         label.add_css_class("view-once-opened");
@@ -2989,8 +3122,9 @@ fn view_once_icon(opened: bool) -> gtk::DrawingArea {
 }
 
 fn download_button(ui: &Rc<Ui>, m: &ChatMessage, label: &str) -> gtk::Button {
-    let b = gtk::Button::with_label(label);
-    b.set_halign(gtk::Align::Start);
+    // With a file's name, which can be long and without spaces.
+    let text = gtk::Label::builder().label(label).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).max_width_chars(50).xalign(0.0).build();
+    let b = gtk::Button::builder().child(&text).halign(gtk::Align::Start).build();
     let view_once = m.content.is_view_once() && !m.key.from_me;
     b.connect_clicked(glib::clone!(
         #[strong] ui,
@@ -3081,7 +3215,7 @@ fn attach_message_menu(ui: &Rc<Ui>, row: &gtk::Widget, anchor: &gtk::Box, m: &Ch
         ));
         group.add_action(&a);
     };
-    add("reply", Box::new(|ui, m| ui.chat.start_reply(ui, &m.key, &m.content.preview())));
+    add("reply", Box::new(|ui, m| ui.chat.start_reply(ui, &m.key, &m.preview())));
     for (i, e) in QUICK_REACTIONS.iter().enumerate() {
         add(&format!("react-{i}"), Box::new(glib::clone!(
             #[to_owned] e,
@@ -3186,10 +3320,13 @@ fn conversation_menu(ui: &Ui, chat: &kit_core::ChatSummary) -> gio::Menu {
     // With its keyboard shortcut beside it.
     menu.append(Some(&fl!("search-in-chat")), Some("app.search"));
     let timer = gio::Menu::new();
-    for (label, action) in [(fl!("timer-off"), "conv.timer-off"), (fl!("timer-24-hours"), "conv.timer-day"), (fl!("timer-7-days"), "conv.timer-week"), (fl!("timer-90-days"), "conv.timer-90")] {
-        timer.append(Some(&label), Some(action));
+    for secs in ui.backend.timers() {
+        timer.append(Some(&dialogs::timer_label(*secs)), Some(&format!("conv.timer-{secs}")));
     }
-    menu.append_submenu(Some(&fl!("disappearing-messages")), &timer);
+    let changeable = chat.kind != ChatKind::Group || ui.backend.groups().is_some_and(|g| g.can_change_groups());
+    if changeable {
+        menu.append_submenu(Some(&fl!("disappearing-messages")), &timer);
+    }
     let section = gio::Menu::new();
     section.append(Some(&if chat.pinned > 0 { fl!("unpin-chat") } else { fl!("pin-chat") }), Some("conv.pin"));
     section.append(Some(&if chat.archived { fl!("unarchive") } else { fl!("archive") }), Some("conv.archive"));
@@ -3206,7 +3343,7 @@ fn conversation_menu(ui: &Ui, chat: &kit_core::ChatSummary) -> gio::Menu {
     if chat.kind == ChatKind::Direct {
         danger.append(Some(&fl!("block")), Some("conv.block"));
         danger.append(Some(&fl!("unblock")), Some("conv.unblock"));
-    } else if chat.kind == ChatKind::Group {
+    } else if chat.kind == ChatKind::Group && changeable {
         danger.append(Some(&fl!("exit-group")), Some("conv.leave"));
     }
     menu.append_section(None, &danger);
@@ -3243,8 +3380,8 @@ fn conversation_actions(ui: &Rc<Ui>, chat: &kit_core::ChatSummary) -> gio::Simpl
         ));
         group.add_action(&a);
     }
-    for (name, secs) in [("timer-off", 0u32), ("timer-day", 86_400), ("timer-week", 604_800), ("timer-90", 7_776_000)] {
-        let a = gio::SimpleAction::new(name, None);
+    for secs in ui.backend.timers().iter().copied() {
+        let a = gio::SimpleAction::new(&format!("timer-{secs}"), None);
         a.connect_activate(glib::clone!(
             #[strong] ui,
             #[strong(rename_to = jid)] chat.jid,

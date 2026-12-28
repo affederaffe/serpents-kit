@@ -11,11 +11,13 @@ use kit_core::{ChatAction, ChatKind, ChatSummary};
 
 use crate::{Ui, dialogs, util};
 use crate::i18n::fl;
+use crate::sync_card::SyncCard;
 
 pub struct Sidebar {
     pub root: adw::ToolbarView,
     stack: adw::ViewStack,
     search: gtk::SearchEntry,
+    pub sync: Rc<SyncCard>,
     /// The only chat searched, if one is; its picture is in the search bar.
     search_in: RefCell<Option<String>>,
     search_chip: adw::Bin,
@@ -137,13 +139,14 @@ impl Sidebar {
         let header = adw::HeaderBar::new();
         let new_menu = gio::Menu::new();
         new_menu.append(Some(&fl!("new-chat")), Some("app.new-chat"));
-        if backend.groups().is_some() {
+        let change_groups = backend.groups().is_some_and(|g| g.can_change_groups());
+        if change_groups {
             new_menu.append(Some(&fl!("new-group")), Some("app.new-group"));
         }
         if backend.communities().is_some() {
             new_menu.append(Some(&fl!("new-community")), Some("app.new-community"));
         }
-        if backend.groups().is_some() {
+        if change_groups {
             new_menu.append(Some(&fl!("join-group-by-link")), Some("app.join-group"));
         }
         let new_button = gtk::MenuButton::builder().icon_name("list-add-symbolic").menu_model(&new_menu).tooltip_text(fl!("new")).build();
@@ -160,6 +163,7 @@ impl Sidebar {
         main_menu.append(Some(&fl!("settings")), Some("app.preferences"));
         main_menu.append(Some(&fl!("about-app", app = crate::app_name())), Some("app.about"));
         main_menu.append(Some(&fl!("log-out")), Some("app.logout"));
+        main_menu.append(Some(&fl!("quit")), Some("app.quit"));
         let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&main_menu).primary(true).build();
         header.pack_end(&menu_button);
 
@@ -178,7 +182,8 @@ impl Sidebar {
         search_bar.set_margin_end(12);
         search_bar.append(&search_chip);
         search_bar.append(&search);
-        let filter = adw::ToggleGroup::new();
+        // Labels in full: what does not fit is scrolled to.
+        let filter = adw::ToggleGroup::builder().can_shrink(false).build();
         for (name, label) in fixed_filters(backend) {
             filter.add(adw::Toggle::builder().name(name).label(label).build());
         }
@@ -196,7 +201,29 @@ impl Sidebar {
         chat_list.add_css_class("navigation-sidebar");
         let chats_page = gtk::Box::new(gtk::Orientation::Vertical, 6);
         chats_page.append(&search_bar);
-        chats_page.append(&filter);
+        let sync = SyncCard::new();
+        sync.root.set_margin_start(12);
+        sync.root.set_margin_end(12);
+        chats_page.append(&sync.root);
+        let filters = gtk::ScrolledWindow::builder().child(&filter).hscrollbar_policy(gtk::PolicyType::External).vscrollbar_policy(gtk::PolicyType::Never).build();
+        // A mouse wheel only turns up and down.
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        wheel.connect_scroll(glib::clone!(
+            #[weak] filters,
+            #[upgrade_or] glib::Propagation::Proceed,
+            move |wheel, _, by| {
+                if by == 0.0 {
+                    return glib::Propagation::Proceed;
+                }
+                let step = if wheel.unit() == gtk::gdk::ScrollUnit::Wheel { 60.0 } else { 1.0 };
+                let at = filters.hadjustment();
+                at.set_value(at.value() + by * step);
+                glib::Propagation::Stop
+            }
+        ));
+        filters.add_controller(wheel);
+        chats_page.append(&filters);
         chats_page.append(&scrolled(&chat_list));
         stack.add_titled_with_icon(&chats_page, Some("chats"), &fl!("tab-chats"), "user-available-symbolic");
 
@@ -263,6 +290,7 @@ impl Sidebar {
             root,
             stack,
             search,
+            sync,
             search_in: RefCell::default(),
             search_chip,
             found: RefCell::default(),
@@ -1196,6 +1224,9 @@ fn short_name(store: &kit_core::store::Store, sender: &str) -> String {
     if sender == kit_core::info::ME {
         return fl!("you");
     }
+    if kit_core::service::get().trusts_own_names() {
+        return store.display_name(sender);
+    }
     store.saved_name(sender).or_else(|| store.push_name(sender).map(|p| format!("~{p}"))).unwrap_or_else(|| store.display_name(sender))
 }
 
@@ -1366,13 +1397,14 @@ fn chat_row(
     let icons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     icons.set_halign(gtk::Align::End);
     let marks = [
-        (c.pinned > 0, "view-pin-symbolic", "orange"),
-        (c.is_muted(now), "audio-volume-muted-symbolic", "red"),
-        (c.ephemeral > 0, "preferences-system-time-symbolic", "teal"),
+        (c.pinned > 0, "view-pin-symbolic", "mark-pinned"),
+        (c.is_muted(now), "audio-volume-muted-symbolic", "mark-muted"),
+        (c.ephemeral > 0, "preferences-system-time-symbolic", "mark-timer"),
     ];
-    for (_, icon, color) in marks.into_iter().filter(|m| m.0) {
+    for (_, icon, class) in marks.into_iter().filter(|m| m.0) {
         let image = gtk::Image::from_icon_name(icon);
-        util::tint(&image, color);
+        // Coloured by the theme, if it has coloured icons.
+        image.add_css_class(class);
         icons.append(&image);
     }
     if c.unread > 0 {

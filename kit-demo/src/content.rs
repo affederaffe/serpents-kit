@@ -23,6 +23,8 @@ pub const PEOPLE: [(&str, &str, &str); 8] = [
     ("person:hugo", "Hugo Martin", "4915550000008"),
 ];
 
+/// Has just written for the first time.
+pub const STRANGER: &str = "person:jo";
 pub const HIKING: &str = "group:hiking";
 pub const HIKERS: [&str; 5] = ["person:anna", "person:ben", "person:carla", "person:david", "person:emma"];
 pub const GARDEN: &str = "community:garden";
@@ -34,9 +36,11 @@ pub const BIRDS: &str = "channel:birds";
 
 /// What a message's file is, kept as its original (see [`Store::raw_message`]).
 pub const EXPIRED: &str = "expired";
+/// In front of a file that only the phone still has.
+pub const ON_PHONE: &str = "phone:";
 
 /// Fills the empty database; `now` is the present.
-pub fn fill(store: &Store, now: i64) -> Result<()> {
+pub fn fill(store: &Store, now: i64, requests: bool) -> Result<()> {
     store.set_own(ME);
     store.set_alias(ME, "tel:4915550000000")?;
     store.set_contact_name(ME, None, Some("Robin"))?;
@@ -47,12 +51,18 @@ pub fn fill(store: &Store, now: i64) -> Result<()> {
     // Known by the name they chose only.
     store.set_alias("person:ivy", "tel:4915550000009")?;
     store.set_contact_name("person:ivy", None, Some("Ivy"))?;
+    store.set_contact_name(STRANGER, None, Some("Jo"))?;
 
     let mut s = Seed { store, now, count: 0 };
     hiking(&mut s)?;
     anna(&mut s)?;
     others(&mut s)?;
     garden(&mut s)?;
+    if requests {
+        s.chat(STRANGER, None)?;
+        s.say(STRANGER, STRANGER, 3 * HOUR, "Hi, is the bicycle still for sale?")?;
+        store.set_chat_flag(STRANGER, ChatFlag::Request, 1)?;
+    }
     stories(&mut s)?;
     calls(&s)?;
     stickers(&s)?;
@@ -112,6 +122,7 @@ pub fn message(store: &Store, chat: &str, id: &str, who: &str, timestamp: i64, c
         sender_name: if from_me { "You".into() } else { store.sender_name_for_cache(who) },
         timestamp,
         content,
+        styles: vec![],
         quoted: None,
         forwarded: false,
         status: if from_me { MessageStatus::Read } else { MessageStatus::Delivered },
@@ -193,6 +204,30 @@ fn hiking(s: &mut Seed) -> Result<()> {
     s.store.set_chat_flag(g, ChatFlag::Pinned, s.now * 1000)
 }
 
+/// Messages with words that do not fit on a line: each has to be broken.
+fn wide(s: &mut Seed, chat: &str) -> Result<()> {
+    let long = "Donaudampfschifffahrtsgesellschaftskapitänsmützenabzeichenverordnungsentwurfsfassung".repeat(2);
+    let file = format!("{}.pdf", "2026-12-24_scan_of_the_contract_with_all_pages_and_signatures_".repeat(3));
+    let poll = Content::Poll { question: long.clone(), options: vec![long.clone(), "Short".into()], selectable: 1 };
+    let event = Content::Event { name: long.clone(), description: Some(long.clone()), start_ts: s.now, end_ts: Some(s.now + 3_600), location: Some(long.clone()), call_link: None, cancelled: false };
+    let contents = [
+        text(&long),
+        Content::Text { text: format!("https://example.org/{long}"), link_title: Some(long.clone()), link_description: Some(long.clone()) },
+        Content::Document { file_name: file, mime: "application/pdf".into(), size: 1_234_567, caption: Some(long.clone()), pages: 12 },
+        photo(1200, 800, 6, Some(&long)),
+        Content::Contact { display_name: long.clone(), vcard: "TEL:4915550000008".into() },
+        Content::Location { latitude: 51.0, longitude: 7.0, name: Some(long.clone()), address: Some(long.clone()), live: false },
+        poll,
+        event,
+        Content::GroupInvite { name: long.clone(), caption: None },
+        Content::System { text: long },
+    ];
+    for (n, content) in contents.into_iter().enumerate() {
+        s.add(chat, chat, 70 * DAY - n as i64 * HOUR, content, Some("list"))?;
+    }
+    Ok(())
+}
+
 fn anna(s: &mut Seed) -> Result<()> {
     let a = "person:anna";
     s.chat(a, None)?;
@@ -201,6 +236,7 @@ fn anna(s: &mut Seed) -> Result<()> {
     s.say(a, ME, 5 * DAY - 3 * MINUTE, "Not yet, show me!")?;
     s.add(a, a, 5 * DAY - 6 * MINUTE, photo(1600, 900, 3, None), Some("photo:1600x900:3"))?;
     s.add(a, a, 90 * DAY, photo(900, 900, 4, Some("An old one")), Some(EXPIRED))?;
+    s.add(a, a, 89 * DAY, photo(1000, 700, 5, Some("One the phone has")), Some(&format!("{ON_PHONE}photo:1000x700:5")))?;
     let question = s.say(a, a, DAY + 4 * HOUR, "Do you still have my *big* rucksack? I can _pick it up_ on the way.")?;
     let mut answer = message(s.store, a, "seed-answer", ME, s.now - DAY - 3 * HOUR, text("Yes, it is by the door."));
     answer.quoted = Some(Quoted { id: question, sender: Some(a.into()), preview: text("Do you still have my *big* rucksack? I can _pick it up_ on the way.").summary().to_stored() });
@@ -236,6 +272,20 @@ fn others(s: &mut Seed) -> Result<()> {
 
     let d = "person:david";
     s.chat(d, None)?;
+    let words = "For Ben’s party, not a word: he gets a kayak. Look at `boats.example.org`, really cheap";
+    let mut secret = message(s.store, d, "seed-secret", d, s.now - 4 * DAY - HOUR, text(words));
+    let range = |part: &str, style| {
+        let start = words.find(part).unwrap_or_default();
+        StyledRange { start, end: start + part.len(), style }
+    };
+    secret.styles = vec![
+        range("not a word", TextStyle::Bold),
+        range("he gets a kayak", TextStyle::Spoiler),
+        range("kayak", TextStyle::Italic),
+        range("`boats.example.org`", TextStyle::Monospace),
+        range("really", TextStyle::Strikethrough),
+    ];
+    s.store.insert_message(&secret, None)?;
     s.say(d, d, 4 * DAY, "The tent is dry again.")?;
     s.store.set_chat_flag(d, ChatFlag::MutedUntil, -1)?;
 
@@ -249,6 +299,7 @@ fn others(s: &mut Seed) -> Result<()> {
     s.chat(h, None)?;
     s.say(h, h, 60 * DAY, "Happy birthday! 🎂")?;
     s.store.set_chat_flag(h, ChatFlag::Archived, 1)?;
+    wide(s, h)?;
 
     // Notes to oneself, and a long chat to scroll in.
     s.chat(ME, None)?;

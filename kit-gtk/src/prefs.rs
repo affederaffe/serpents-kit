@@ -136,7 +136,12 @@ fn blocked_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
         move |ui, list| {
             expander.set_subtitle(&format!("{}", list.len()));
             for jid in list {
-                let row = adw::ActionRow::builder().title(ui.backend.store().display_name(&jid)).subtitle(&jid).build();
+                let store = ui.backend.store();
+                let name = store.display_name(&jid);
+                let row = adw::ActionRow::builder().title(glib::markup_escape_text(&name).as_str()).build();
+                if let Some(number) = store.phone_number(&jid).filter(|n| *n != name) {
+                    row.set_subtitle(&number);
+                }
                 let unblock = gtk::Button::with_label(&fl!("unblock"));
                 unblock.set_valign(gtk::Align::Center);
                 unblock.connect_clicked(glib::clone!(
@@ -169,17 +174,22 @@ fn app_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
 
     type Getter = Box<dyn Fn(&kit_core::PrivacyConfig) -> bool>;
     type Setter = Box<dyn Fn(&mut kit_core::PrivacyConfig, bool)>;
-    let mut items: Vec<(String, String, Getter, Setter)> = vec![
-        (fl!("show-online"), fl!("show-online-subtitle", app = crate::app_name()), Box::new(|p| p.announce_online), Box::new(|p, v| p.announce_online = v)),
+    let mut items: Vec<(String, String, Getter, Setter)> = vec![];
+    if ui.backend.has_presence() {
+        items.push((fl!("show-online"), fl!("show-online-subtitle", app = crate::app_name()), Box::new(|p| p.announce_online), Box::new(|p, v| p.announce_online = v)));
+    }
+    items.extend::<[(String, String, Getter, Setter); 2]>([
         (fl!("send-read-receipts"), fl!("send-read-receipts-subtitle"), Box::new(|p| p.send_read_receipts), Box::new(|p, v| p.send_read_receipts = v)),
         (fl!("send-typing"), fl!("send-typing-subtitle"), Box::new(|p| p.send_typing), Box::new(|p, v| p.send_typing = v)),
-    ];
+    ]);
     for crate::Switch { key, default, title, subtitle } in (crate::app().switches)() {
         items.push((title, subtitle, Box::new(move |p| p.extra(key, default)), Box::new(move |p, v| {
             p.extra.insert(key.into(), v);
         })));
     }
-    items.push((fl!("load-history"), fl!("load-history-subtitle"), Box::new(|p| p.history_sync), Box::new(|p, v| p.history_sync = v)));
+    if ui.backend.chooses_history() {
+        items.push((fl!("load-history"), fl!("load-history-subtitle"), Box::new(|p| p.history_sync), Box::new(|p, v| p.history_sync = v)));
+    }
     let config = Rc::new(std::cell::RefCell::new(config));
     for (title, subtitle, get, set) in items {
         let row = adw::SwitchRow::builder().title(title).subtitle(subtitle).active(get(&config.borrow().privacy)).build();
@@ -197,9 +207,10 @@ fn app_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
         switches.add(&row);
     }
     let notifications = adw::PreferencesGroup::builder().title(fl!("notifications")).build();
-    let items: [(String, String, Getter, Setter); 2] = [
+    let items: [(String, String, Getter, Setter); 3] = [
         (fl!("show-notifications"), fl!("show-notifications-subtitle"), Box::new(|p| p.notifications), Box::new(|p, v| p.notifications = v)),
         (fl!("show-message-text"), fl!("show-message-text-subtitle"), Box::new(|p| p.notification_text), Box::new(|p, v| p.notification_text = v)),
+        (fl!("run-in-background"), fl!("run-in-background-subtitle"), Box::new(|p| p.background), Box::new(|p, v| p.background = v)),
     ];
     for (title, subtitle, get, set) in items {
         let row = adw::SwitchRow::builder().title(title).subtitle(subtitle).active(get(&config.borrow().privacy)).build();
@@ -210,6 +221,10 @@ fn app_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
                 let mut c = config.borrow_mut();
                 set(&mut c.privacy, r.is_active());
                 ui.notifier.configure(&c.privacy);
+                if c.privacy.background && !ui.background.get() {
+                    glib::spawn_future_local(ask_for_background(ui.clone()));
+                }
+                ui.background.set(c.privacy.background);
                 if let Err(e) = c.save_privacy() {
                     ui.fail(fl!("could-not-save"), e);
                 }
@@ -316,4 +331,19 @@ fn profile_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
         }
     ));
     page
+}
+
+/// In a sandbox, the desktop ends apps without a window unless the user allowed
+/// it; others may go on as they like.
+async fn ask_for_background(ui: Rc<Ui>) {
+    if !ashpd::is_sandboxed() {
+        return;
+    }
+    let reason = fl!("run-in-background-subtitle");
+    let answer = async { ashpd::desktop::background::Background::request().reason(reason.as_str()).send().await?.response() };
+    match answer.await {
+        Ok(a) if a.run_in_background() => {}
+        Ok(_) => ui.toast(fl!("background-refused", app = crate::app_name())),
+        Err(e) => log::warn!("permission to stay in the background: {e}"),
+    }
 }

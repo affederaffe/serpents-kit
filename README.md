@@ -58,6 +58,12 @@ What the UI shows is kept in one SQLite file, accessed with
 `kit-core/src/store/schema.rs`, the queries in `kit-core/src/store.rs`. Keys and the
 like are the backend's business, in a database of its own.
 
+Speech models are large, so all apps share them: they are in
+`~/.local/share/speech-models`, where each app notes which one it uses, and
+none removes one that another needs. A Flatpak needs
+`--filesystem=xdg-data/speech-models:create` for that. An app started with
+`<APP>_DATA_DIR` keeps its models there.
+
 The kit is in development: nothing is kept compatible with databases or settings
 of earlier versions. To change the tables, edit
 `kit-core/migrations/0001_initial/up.sql` and `schema.rs`; the apps then have to be

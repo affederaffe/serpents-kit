@@ -304,7 +304,7 @@ impl Viewer {
         self.path.replace(None);
 
         if !m.content.is_media() {
-            let written = m.content.preview().trim().to_string();
+            let written = m.preview().trim().to_string();
             self.pic.set_paintable(None::<&gdk::Paintable>);
             self.describe(&written);
             self.running.replace(Running::Timed { shown: Duration::ZERO, total: reading_time(&written) });
@@ -424,7 +424,7 @@ impl Viewer {
                     Some(frames) => self.show_frames(&frames),
                     None => {
                         self.pic.set_paintable(None::<&gdk::Paintable>);
-                        self.describe(m.content.preview().trim());
+                        self.describe(m.preview().trim());
                     }
                 }
                 p.stay_at_end();

@@ -24,6 +24,10 @@ pub enum Fault {
     Banned,
     /// Changed by someone else at the same time.
     Changed,
+    /// A group's only admin cannot leave before someone else is one.
+    OnlyAdmin,
+    /// No more chats can be pinned.
+    PinsFull,
     StickerStore,
     /// The CDN no longer serves the attachment; only the phone can re-upload it.
     MediaExpired,
@@ -61,6 +65,8 @@ pub enum Fault {
     FileDenied,
     File,
     SavedData,
+    /// Where the desktop keeps passwords: it is missing, or stays locked.
+    Keyring,
     Sound,
 
     /// Anything else is the app's.
@@ -104,6 +110,8 @@ impl Error {
             Fault::TooMany => fl!("error-too-many", service = service),
             Fault::Banned => fl!("error-banned", service = service),
             Fault::Changed => fl!("error-changed"),
+            Fault::OnlyAdmin => fl!("error-only-admin"),
+            Fault::PinsFull => fl!("error-pins-full"),
             Fault::StickerStore => fl!("error-sticker-store", service = service),
             Fault::MediaExpired => fl!("error-media-expired", service = service),
             Fault::Recipient => fl!("error-recipient"),
@@ -130,6 +138,7 @@ impl Error {
             Fault::FileDenied => fl!("error-file-denied", app = app),
             Fault::File => fl!("error-file"),
             Fault::SavedData => fl!("error-saved-data", app = app),
+            Fault::Keyring => fl!("error-keyring", app = app),
             Fault::Sound => fl!("error-sound"),
             Fault::App => fl!("error-app", app = app),
         }
@@ -194,7 +203,7 @@ mod tests {
         let errors: Vec<_> = all.lines().filter_map(|l| l.strip_prefix("error-")?.split_once(" = ")).collect();
         assert!(errors.len() > 30, "{}", errors.len());
         for (id, text) in errors {
-            let text = text.replace("{ $service }", "WhatsApp").replace("{ $app }", "Frequency");
+            let text = text.replace("{ $service }", "WhatsApp").replace("{ $app }", "Natter");
             assert!(text.chars().count() <= 63, "error-{id}: {} characters", text.chars().count());
             assert!(!text.contains('{'), "error-{id} has a part filled in");
         }

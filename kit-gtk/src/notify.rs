@@ -176,6 +176,9 @@ impl Notifier {
             n.set_icon(&icon);
         }
         n.set_default_action_and_target_value("app.open-chat", Some(&jid.to_variant()));
+        if crate::reply::possible(&chat) {
+            n.add_button_with_target_value(&fl!("reply"), "app.reply", Some(&jid.to_variant()));
+        }
         n.add_button_with_target_value(&fl!("mark-as-read"), "app.mark-read", Some(&jid.to_variant()));
         self.clear.borrow_mut().remove(jid);
         self.app.send_notification(Some(&chat_id(jid)), &n);
@@ -340,8 +343,8 @@ fn keep_unread(lines: &mut Vec<(String, String)>, unread: &HashSet<String>) -> (
     (before, lines.len())
 }
 
-fn line(ui: &Ui, m: &ChatMessage) -> String {
-    let text = util::one_line(&m.content.preview());
+pub fn line(ui: &Ui, m: &ChatMessage) -> String {
+    let text = util::one_line(&m.preview());
     let mut line = match &m.key.sender {
         Some(sender) => fl!("notification-group-line", name = ui.backend.store().display_name(sender), text = text),
         None => text,
@@ -393,12 +396,14 @@ mod tests {
             locked: false,
             ephemeral: 0,
             parent: None,
+            request: false,
         };
         let m = ChatMessage {
             key: MsgKey { chat: chat.jid.clone(), id: "A".into(), from_me: false, sender: None },
             sender_name: "A".into(),
             timestamp: 100,
             content: Content::Text { text: "hi".into(), link_title: None, link_description: None },
+            styles: vec![],
             quoted: None,
             forwarded: false,
             status: MessageStatus::Delivered,

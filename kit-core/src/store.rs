@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sqlite::pragma::{ConnectionPragma, PerConnection, PerSchema, Pragma, PragmaKeyword, SchemaPragma, WritePragma};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
@@ -66,6 +67,41 @@ impl WritePragma for QueryOnly {
     type Argument<'a> = bool;
 }
 
+/// The key of an encrypted database: 32 random bytes.
+#[derive(Clone)]
+pub struct Key([u8; 32]);
+
+impl Key {
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// As SQLCipher takes it to mean the key itself, not a password that a key
+    /// has to be made of first, which takes a while for each connection.
+    pub fn raw(&self) -> String {
+        let hex: String = self.0.iter().map(|b| format!("{b:02x}")).collect();
+        format!("x'{hex}'")
+    }
+}
+
+/// Unlocks an encrypted database, or makes a new one encrypted. The app has to
+/// bring SQLCipher for that; plain SQLite would take the command, do nothing,
+/// and write everything in the clear.
+fn unlock(conn: &mut SqliteConnection, key: &Key) -> Result<()> {
+    #[derive(QueryableByName)]
+    struct Cipher {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        #[allow(dead_code)]
+        cipher_version: String,
+    }
+    conn.batch_execute(&format!("PRAGMA key = \"{}\"", key.raw()))?;
+    let cipher: Vec<Cipher> = diesel::sql_query("PRAGMA cipher_version").load(conn)?;
+    if cipher.is_empty() {
+        return Err(Fault::App.with("SQLite cannot encrypt: SQLCipher is not in this program"));
+    }
+    Ok(())
+}
+
 pub fn connect(path: &Path) -> Result<SqliteConnection> {
     let path = path.to_str().ok_or_else(|| Fault::SavedData.with(format!("{} is not valid UTF-8", path.display())))?;
     let mut conn = SqliteConnection::establish(path)?;
@@ -75,6 +111,22 @@ pub fn connect(path: &Path) -> Result<SqliteConnection> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, None)
+    }
+
+    /// A database that nobody without `key` can read.
+    pub fn open_encrypted(path: &Path, key: &Key) -> Result<Self> {
+        Self::open_with(path, Some(key))
+    }
+
+    fn open_with(path: &Path, key: Option<&Key>) -> Result<Self> {
+        let connect = |path| {
+            let mut conn = connect(path)?;
+            if let Some(key) = key {
+                unlock(&mut conn, key)?;
+            }
+            Ok::<_, Error>(conn)
+        };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -248,6 +300,11 @@ impl Store {
             let named = self.chat(&bare).ok().flatten().map(|c| c.name).filter(|n| !n.trim().is_empty() && !service().is_placeholder(n));
             return named.unwrap_or_else(|| if kind == ChatKind::Group { fl!("unknown-group") } else { fl!("unknown-channel") });
         }
+        if service().trusts_own_names()
+            && let Some(p) = self.push_name(jid)
+        {
+            return p;
+        }
         if let Some(pn) = self.phone_number(jid) {
             return pn;
         }
@@ -279,7 +336,8 @@ impl Store {
     /// push name added for someone not in the address book (`+49 … ~Name`).
     pub fn sender_label(&self, jid: &str) -> String {
         let name = self.display_name(jid);
-        if self.saved_name(jid).is_none()
+        if !service().trusts_own_names()
+            && self.saved_name(jid).is_none()
             && !name.starts_with('~')
             && let Some(p) = self.push_name(jid)
         {
@@ -317,6 +375,12 @@ impl Store {
                 *own = vec![lid.to_string(), pn.to_string()];
             }
         })
+    }
+
+    /// The address is no longer one of a person's.
+    pub fn forget_alias(&self, lid: &str) -> Result<()> {
+        diesel::delete(jid_alias::table.find(lid)).execute(&mut *self.db())?;
+        Ok(())
     }
 
     // What an address means is asked for here, not read from it.
@@ -684,6 +748,7 @@ impl Store {
             ChatFlag::Favourite => chat.set(chats::favourite.eq(on)).execute(db),
             ChatFlag::Locked => chat.set(chats::locked.eq(on)).execute(db),
             ChatFlag::Ephemeral => chat.set(chats::ephemeral.eq(value)).execute(db),
+            ChatFlag::Request => chat.set(chats::request.eq(on)).execute(db),
         }?;
         Ok(())
     }
@@ -704,7 +769,7 @@ impl Store {
             _ if m.key.from_me => Some(crate::info::ME),
             _ => m.key.sender.as_deref(),
         };
-        self.bump_chat(&m.key.chat, sender, &m.content.summary().to_stored(), m.timestamp, unread_delta)
+        self.bump_chat(&m.key.chat, sender, &m.summary().to_stored(), m.timestamp, unread_delta)
     }
 
     /// Sets the chat's last message time, its summary ([`Summary::to_stored`])
@@ -995,7 +1060,7 @@ impl Store {
     /// Inserts a message; returns `false` if it already existed (duplicates
     /// arrive during history sync and offline drains).
     pub fn insert_message(&self, msg: &ChatMessage, raw: Option<&[u8]>) -> Result<bool> {
-        let body = Body { content: msg.content.clone(), quoted: msg.quoted.clone(), forwarded: msg.forwarded };
+        let body = Body { content: msg.content.clone(), quoted: msg.quoted.clone(), forwarded: msg.forwarded, styles: msg.styles.clone() };
         let n = diesel::insert_or_ignore_into(messages::table)
             .values((
                 messages::chat.eq(&msg.key.chat),
@@ -1044,6 +1109,74 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Files many messages of a history at once, with their reactions and all.
+    /// Those that are here already stay as they are. Returns how many were new.
+    /// The chats have to be there; [`Self::settle_chat`] brings them up to date
+    /// afterwards.
+    pub fn import(&self, items: &[Imported]) -> Result<u64> {
+        self.write(|db| {
+            let mut new = 0;
+            for Imported { message: m, raw, expires_after, expires_at, receipts, votes } in items {
+                let body = Body { content: m.content.clone(), quoted: m.quoted.clone(), forwarded: m.forwarded, styles: m.styles.clone() };
+                let (chat, id) = (&m.key.chat, &m.key.id);
+                let added = diesel::insert_or_ignore_into(messages::table)
+                    .values((
+                        messages::chat.eq(chat),
+                        messages::id.eq(id),
+                        messages::from_me.eq(m.key.from_me),
+                        messages::sender.eq(&m.key.sender),
+                        messages::sender_name.eq(&m.sender_name),
+                        messages::ts.eq(m.timestamp),
+                        messages::body.eq(body.to_stored()?),
+                        messages::raw.eq(raw),
+                        messages::status.eq(m.status as i32),
+                        messages::starred.eq(m.starred),
+                        messages::pinned.eq(m.pinned),
+                        messages::edited.eq(m.edited),
+                        messages::revoked.eq(m.revoked),
+                        messages::expires_after.eq(i64::from(*expires_after)),
+                        messages::expires_at.eq(expires_at),
+                    ))
+                    .execute(db)?;
+                if added == 0 {
+                    continue;
+                }
+                new += 1;
+                for r in &m.reactions {
+                    diesel::insert_or_ignore_into(reactions::table)
+                        .values((reactions::chat.eq(chat), reactions::id.eq(id), reactions::sender.eq(&r.sender), reactions::emoji.eq(&r.emoji)))
+                        .execute(db)?;
+                }
+                for r in receipts {
+                    diesel::insert_or_ignore_into(receipts::table)
+                        .values((
+                            receipts::chat.eq(chat),
+                            receipts::id.eq(id),
+                            receipts::who.eq(&r.who),
+                            receipts::delivered.eq(r.delivered),
+                            receipts::read.eq(r.read),
+                            receipts::played.eq(r.played),
+                        ))
+                        .execute(db)?;
+                }
+                for (voter, options) in votes {
+                    let options = serde_json::to_string(options).unwrap_or_else(|_| "[]".into());
+                    diesel::insert_or_ignore_into(poll_votes::table)
+                        .values((poll_votes::chat.eq(chat), poll_votes::id.eq(id), poll_votes::voter.eq(voter), poll_votes::options.eq(options)))
+                        .execute(db)?;
+                }
+            }
+            Ok(new)
+        })
+    }
+
+    /// After an import: the chat's newest message, and what is unread after
+    /// `read_until` (Unix seconds).
+    pub fn settle_chat(&self, chat: &str, read_until: i64) -> Result<()> {
+        self.refresh_preview(chat)?;
+        self.mark_read_until(chat, read_until)
+    }
+
     /// Changes the body of a stored message with `change`, unless that returns
     /// `false` or the message is unknown. `raw` replaces the original if given;
     /// `edited` marks the message as edited by its sender.
@@ -1074,7 +1207,13 @@ impl Store {
     }
 
     pub fn replace_content(&self, chat: &str, id: &str, content: &Content, raw: Option<&[u8]>) -> Result<()> {
+        self.replace_styled(chat, id, content, &[], raw)
+    }
+
+    /// The same, for text that is not plain.
+    pub fn replace_styled(&self, chat: &str, id: &str, content: &Content, styles: &[StyledRange], raw: Option<&[u8]>) -> Result<()> {
         self.change_body(chat, id, raw, true, |body| {
+            body.styles = styles.to_vec();
             body.content = content.clone();
             true
         })
@@ -1180,8 +1319,110 @@ impl Store {
         self.write(|db| {
             diesel::delete(messages::table.find((chat, id))).execute(db)?;
             diesel::delete(reactions::table.filter(reactions::chat.eq(chat)).filter(reactions::id.eq(id))).execute(db)?;
+            diesel::delete(receipts::table.filter(receipts::chat.eq(chat)).filter(receipts::id.eq(id))).execute(db)?;
             Ok(())
         })
+    }
+
+    /// The message with this id, in whichever chat it is, and those whose id is
+    /// this one, a colon and something more.
+    pub fn messages_with_id(&self, id: &str) -> Result<Vec<MsgKey>> {
+        let rows: Vec<(String, String, bool, Option<String>)> = messages::table
+            .filter(messages::id.eq(id).or(messages::id.gt(format!("{id}:")).and(messages::id.lt(format!("{id};")))))
+            .order(messages::id)
+            .select((messages::chat, messages::id, messages::from_me, messages::sender))
+            .load(&mut *self.rdb())?;
+        Ok(rows.into_iter().map(|(chat, id, from_me, sender)| MsgKey { chat, id, from_me, sender }).collect())
+    }
+
+    /// The message is to disappear `after` seconds from when its time starts
+    /// ([`Store::start_expiry`]).
+    pub fn set_expiry(&self, chat: &str, id: &str, after: u32) -> Result<()> {
+        diesel::update(messages::table.find((chat, id)))
+            .set(messages::expires_after.eq(i64::from(after)))
+            .execute(&mut *self.db())?;
+        Ok(())
+    }
+
+    /// From `now` on (Unix seconds), the time of these messages of a chat runs,
+    /// if they are to disappear and it does not run yet.
+    pub fn start_expiry(&self, chat: &str, ids: &[String], now: i64) -> Result<()> {
+        self.write(|db| {
+            for some in ids.chunks(500) {
+                diesel::update(messages::table.filter(messages::chat.eq(chat)).filter(messages::id.eq_any(some)))
+                    .filter(messages::expires_after.gt(0))
+                    .filter(messages::expires_at.eq(0))
+                    .set(messages::expires_at.eq(messages::expires_after + now))
+                    .execute(db)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The messages whose time is over at `now`, with their files.
+    pub fn expired(&self, now: i64) -> Result<Vec<(MsgKey, Option<String>)>> {
+        messages::table
+            .filter(messages::expires_at.gt(0))
+            .filter(messages::expires_at.le(now))
+            .select((messages::chat, messages::id, messages::from_me, messages::sender, messages::media_path))
+            .load_iter::<(String, String, bool, Option<String>, Option<String>), _>(&mut *self.rdb())?
+            .map(|row| row.map(|(chat, id, from_me, sender, path)| (MsgKey { chat, id, from_me, sender }, path)).map_err(Error::from))
+            .collect()
+    }
+
+    /// When the next message disappears (Unix seconds).
+    pub fn next_expiry(&self) -> Result<Option<i64>> {
+        Ok(messages::table
+            .filter(messages::expires_at.gt(0))
+            .select(diesel::dsl::min(messages::expires_at))
+            .first(&mut *self.rdb())?)
+    }
+
+    /// The chat's preview becomes that of its newest message, after others were
+    /// deleted.
+    pub fn refresh_preview(&self, chat: &str) -> Result<()> {
+        match self.messages(chat, 1, None)?.pop() {
+            Some(m) => self.bump_chat_with(&ChatMessage { timestamp: i64::MAX, ..m }, 0)?,
+            None => return self.clear_preview(chat),
+        }
+        let last: Option<i64> =
+            messages::table.filter(messages::chat.eq(chat)).select(diesel::dsl::max(messages::ts)).first(&mut *self.rdb())?;
+        diesel::update(chats::table.find(chat)).set(chats::last_ts.eq(last.unwrap_or_default())).execute(&mut *self.db())?;
+        Ok(())
+    }
+
+    fn clear_preview(&self, chat: &str) -> Result<()> {
+        diesel::update(chats::table.find(chat))
+            .set((chats::preview.eq(""), chats::preview_sender.eq(None::<String>)))
+            .execute(&mut *self.db())?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------- notes
+
+    /// What the backend keeps for itself under `key`.
+    pub fn note(&self, key: &str) -> Option<String> {
+        notes::table.find(key).select(notes::value).first(&mut *self.rdb()).ok()
+    }
+
+    pub fn set_note(&self, key: &str, value: &str) -> Result<()> {
+        diesel::replace_into(notes::table).values((notes::key.eq(key), notes::value.eq(value))).execute(&mut *self.db())?;
+        Ok(())
+    }
+
+    /// Many notes at once.
+    pub fn set_notes(&self, all: &[(String, String)]) -> Result<()> {
+        self.write(|db| {
+            for (key, value) in all {
+                diesel::replace_into(notes::table).values((notes::key.eq(key), notes::value.eq(value))).execute(db)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn forget_note(&self, key: &str) -> Result<()> {
+        diesel::delete(notes::table.find(key)).execute(&mut *self.db())?;
+        Ok(())
     }
 
     /// Someone got, read or played a message of ours: when, or 0 where that
@@ -1232,7 +1473,7 @@ impl Store {
     pub fn preview_edited(&self, chat: &str, id: &str) -> Result<bool> {
         let newest: Option<String> = messages::table
             .filter(messages::chat.eq(chat))
-            .order((messages::ts.desc(), diesel::dsl::sql::<diesel::sql_types::BigInt>("rowid").desc()))
+            .order((messages::ts.desc(), rowid().desc()))
             .select(messages::id)
             .first(&mut *self.rdb())
             .optional()?;
@@ -1281,6 +1522,22 @@ impl Store {
         Ok(())
     }
 
+    /// A message as it was before it was changed, with its original.
+    pub fn restore_message(&self, m: &ChatMessage, raw: Option<&[u8]>) -> Result<()> {
+        let body = Body { content: m.content.clone(), quoted: m.quoted.clone(), forwarded: m.forwarded, styles: m.styles.clone() };
+        diesel::update(messages::table.find((&m.key.chat, &m.key.id)))
+            .set((messages::body.eq(body.to_stored()?), messages::raw.eq(raw), messages::edited.eq(m.edited), messages::revoked.eq(m.revoked)))
+            .execute(&mut *self.db())?;
+        Ok(())
+    }
+
+    /// Keeps the original of a message that was stored without it: ours, before
+    /// it was sent.
+    pub fn set_raw_message(&self, chat: &str, id: &str, raw: Option<&[u8]>) -> Result<()> {
+        diesel::update(messages::table.find((chat, id))).set(messages::raw.eq(raw)).execute(&mut *self.db())?;
+        Ok(())
+    }
+
     pub fn raw_message(&self, chat: &str, id: &str) -> Result<Option<Vec<u8>>> {
         let raw: Option<Option<Vec<u8>>> =
             messages::table.find((chat, id)).select(messages::raw).first(&mut *self.rdb()).optional()?;
@@ -1301,7 +1558,7 @@ impl Store {
         let rows = messages::table
             .filter(messages::chat.eq(chat))
             .filter(messages::ts.ge(from))
-            .order(messages::ts)
+            .order((messages::ts, rowid()))
             .limit(limit.into())
             .select(MessageRow::as_select())
             .load(&mut *self.rdb())?;
@@ -1313,11 +1570,12 @@ impl Store {
         let mut rows = messages::table
             .filter(messages::chat.eq(chat))
             .filter(messages::ts.lt(before.unwrap_or(i64::MAX)))
-            .order(messages::ts.desc())
+            // Those of the same second as they came.
+            .order((messages::ts.desc(), rowid().desc()))
             .limit(limit.into())
             .select(MessageRow::as_select())
             .load(&mut *self.rdb())?;
-        rows.sort_by_key(|m| m.ts);
+        rows.reverse();
         Ok(rows.into_iter().map(|m| self.decorate(m.into())).collect())
     }
 
@@ -1725,6 +1983,11 @@ impl Store {
 
 // --------------------------------------------------------------- shared queries
 
+/// The order in which rows were added.
+fn rowid() -> diesel::expression::SqlLiteral<diesel::sql_types::BigInt> {
+    diesel::dsl::sql("rowid")
+}
+
 /// Patterns for a message's kind in its JSON body ([`Body`]).
 const IMAGE: &str = "%\"Image\":{%";
 const VIDEO: &str = "%\"Video\":{%";
@@ -1788,7 +2051,7 @@ fn write_call_line(db: &mut SqliteConnection, c: &CallRow) -> Result<()> {
     }
     let id = call_line_id(&c.id);
     let result = CallResult::parse(&c.result);
-    let body = Body { content: Content::Call { video: c.video, result, duration: c.duration }, quoted: None, forwarded: false }
+    let body = Body { content: Content::Call { video: c.video, result, duration: c.duration }, quoted: None, forwarded: false, styles: vec![] }
         .to_stored()?;
     let updated = diesel::update(messages::table.find((&c.peer, &id)))
         .set((messages::body.eq(&body), messages::ts.eq(c.ts), messages::from_me.eq(c.from_me)))
@@ -1886,22 +2149,25 @@ pub struct Names {
 impl Names {
     /// Like [`Store::display_name`], for people.
     pub fn display_name(&self, jid: &str) -> String {
+        self.known_name(jid).unwrap_or_else(|| {
+            let jid = bare(jid);
+            if service().is_main(&jid) { fl!("unknown-contact") } else { service().user(&jid).to_string() }
+        })
+    }
+
+    /// The same, if there is a name or a number to show.
+    pub fn known_name(&self, jid: &str) -> Option<String> {
         let jid = bare(jid);
         let other = self.other.get(&jid);
         let known = || [Some(&jid), other].into_iter().flatten().filter_map(|j| self.people.get(j));
-        if let Some(name) = known().find_map(|p| p.0.clone().filter(|n| !n.trim().is_empty() && !service().is_placeholder(n))) {
-            return name;
+        let saved = known().find_map(|p| p.0.clone().filter(|n| !n.trim().is_empty() && !service().is_placeholder(n)));
+        let own = || known().find_map(|p| p.1.clone().filter(|n| !n.trim().is_empty()));
+        let number = || [Some(&jid), other].into_iter().flatten().find_map(|j| service().phone_number(j)).map(format_phone);
+        let masked = || self.people.get(&jid).and_then(|p| p.2.clone());
+        if service().trusts_own_names() {
+            return saved.or_else(own).or_else(number).or_else(masked);
         }
-        if let Some(pn) = [Some(&jid), other].into_iter().flatten().find_map(|j| service().phone_number(j)) {
-            return format_phone(pn);
-        }
-        if let Some(push) = known().find_map(|p| p.1.clone().filter(|n| !n.trim().is_empty())) {
-            return format!("~{push}");
-        }
-        if let Some(masked) = self.people.get(&jid).and_then(|p| p.2.clone()) {
-            return masked;
-        }
-        if service().is_main(&jid) { fl!("unknown-contact") } else { service().user(&jid).to_string() }
+        saved.or_else(number).or_else(|| own().map(|n| format!("~{n}"))).or_else(masked)
     }
 }
 
@@ -1911,6 +2177,8 @@ struct Body {
     content: Content,
     quoted: Option<Quoted>,
     forwarded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    styles: Vec<StyledRange>,
 }
 
 impl Body {
@@ -1936,6 +2204,7 @@ struct ChatRow {
     locked: bool,
     ephemeral: i64,
     parent: Option<String>,
+    request: bool,
 }
 
 /// Whether a chat has a message that is not a system message.
@@ -1967,6 +2236,7 @@ impl From<(ChatRow, bool)> for ChatSummary {
             locked: c.locked,
             ephemeral: c.ephemeral as u32,
             parent: c.parent,
+            request: c.request,
         }
     }
 }
@@ -1996,6 +2266,7 @@ impl From<MessageRow> for ChatMessage {
             content: Content::Unsupported { kind: "corrupt".into() },
             quoted: None,
             forwarded: false,
+            styles: vec![],
         });
         // Names that are words, not names, in the current language.
         let sender_name = if m.from_me {
@@ -2010,6 +2281,7 @@ impl From<MessageRow> for ChatMessage {
             sender_name,
             timestamp: m.ts,
             content: body.content,
+            styles: body.styles,
             quoted: body.quoted,
             forwarded: body.forwarded,
             status: MessageStatus::from_i64(m.status.into()),
@@ -2121,6 +2393,20 @@ fn bare(address: &str) -> String {
     service().bare(address)
 }
 
+/// A message of a history (see [`Store::import`]).
+#[derive(Debug, Clone)]
+pub struct Imported {
+    pub message: ChatMessage,
+    pub raw: Option<Vec<u8>>,
+    /// See [`Store::set_expiry`].
+    pub expires_after: u32,
+    /// When it disappears (Unix seconds); 0: not yet running.
+    pub expires_at: i64,
+    pub receipts: Vec<Receipt>,
+    /// Of a poll: who chose what.
+    pub votes: Vec<(String, Vec<String>)>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ChatFlag {
     Unread,
@@ -2131,6 +2417,8 @@ pub enum ChatFlag {
     Favourite,
     Locked,
     Ephemeral,
+    /// See [`crate::backend::Requests`].
+    Request,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2178,6 +2466,7 @@ mod tests {
             sender_name: "A".into(),
             timestamp: ts,
             content: Content::Text { text: t.into(), link_title: None, link_description: None },
+            styles: vec![],
             quoted: None,
             forwarded: false,
             status: MessageStatus::Delivered,
@@ -2189,6 +2478,110 @@ mod tests {
             poll_tally: vec![],
             media_path: None,
         }
+    }
+
+    #[test]
+    fn no_encryption_without_sqlcipher() {
+        // The kit's own tests run with plain SQLite: it has to refuse.
+        let dir = std::env::temp_dir().join(format!("kit-test-key-{}", std::process::id()));
+        let path = dir.join("t.db");
+        assert!(Store::open_encrypted(&path, &Key::new([7; 32])).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_history_is_filed_at_once() {
+        let dir = std::env::temp_dir().join(format!("kit-test-import-{}", std::process::id()));
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        let chat = "1@s.whatsapp.net";
+        store.ensure_chat(chat, None, ChatKind::Direct).unwrap();
+        // One of them came by itself already, and was read since.
+        store.insert_message(&text(chat, "2", 20, "two"), None).unwrap();
+        let import = |id: &str, ts, words: &str| {
+            let mut message = text(chat, id, ts, words);
+            message.reactions = vec![Reaction { sender: "me".into(), emoji: "👍".into() }];
+            let receipt = Receipt { who: chat.into(), delivered: 5, read: 0, played: 0 };
+            Imported { message, raw: Some(vec![1]), expires_after: 60, expires_at: 500, receipts: vec![receipt], votes: vec![] }
+        };
+        let items = [import("1", 10, "one"), import("2", 20, "other"), import("3", 30, "three")];
+        assert_eq!(store.import(&items).unwrap(), 2);
+        assert_eq!(store.import(&items).unwrap(), 0);
+        store.settle_chat(chat, 20).unwrap();
+        let c = store.chat(chat).unwrap().unwrap();
+        assert_eq!((c.preview.as_str(), c.last_ts, c.unread), ("three", 30, 1));
+        let words: Vec<String> = store.messages(chat, 10, None).unwrap().iter().map(|m| m.content.preview()).collect();
+        assert_eq!(words, ["one", "two", "three"]);
+        assert_eq!(store.message(chat, "1").unwrap().unwrap().reactions.len(), 1);
+        assert_eq!(store.receipts(chat, "3").unwrap().len(), 1);
+        assert_eq!(store.expired(600).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hidden_text_stays_out_of_the_chat_list() {
+        let dir = std::env::temp_dir().join(format!("kit-test-spoiler-{}", std::process::id()));
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        let chat = "1@s.whatsapp.net";
+        store.ensure_chat(chat, None, ChatKind::Direct).unwrap();
+        let hidden = StyledRange { start: 4, end: 14, style: TextStyle::Spoiler };
+        let m = ChatMessage { styles: vec![hidden], ..text(chat, "a", 5, "It’s the butler") };
+        store.insert_message(&m, None).unwrap();
+        store.bump_chat_with(&m, 1).unwrap();
+        assert_eq!(store.message(chat, "a").unwrap().unwrap().styles, [hidden]);
+        assert_eq!(store.chat(chat).unwrap().unwrap().preview, "It’▒ ▒▒▒ ▒▒▒ler");
+        store.replace_content(chat, "a", &Content::Notice { notice: Notice::Deleted }, None).unwrap();
+        assert!(store.message(chat, "a").unwrap().unwrap().styles.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn messages_of_one_second_stay_in_order() {
+        let dir = std::env::temp_dir().join(format!("kit-test-second-{}", std::process::id()));
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        let chat = "1@s.whatsapp.net";
+        store.ensure_chat(chat, None, ChatKind::Direct).unwrap();
+        for id in ["c", "a", "b"] {
+            store.insert_message(&text(chat, id, 5, id), None).unwrap();
+        }
+        let ids = |list: Vec<ChatMessage>| list.into_iter().map(|m| m.key.id).collect::<Vec<_>>();
+        assert_eq!(ids(store.messages(chat, 10, None).unwrap()), ["c", "a", "b"]);
+        assert_eq!(ids(store.messages(chat, 2, None).unwrap()), ["a", "b"]);
+        assert_eq!(ids(store.messages_after(chat, 10, 5).unwrap()), ["c", "a", "b"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn messages_disappear_after_they_were_read() {
+        let dir = std::env::temp_dir().join(format!("kit-test-expiry-{}", std::process::id()));
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        let chat = "1@s.whatsapp.net";
+        store.ensure_chat(chat, None, ChatKind::Direct).unwrap();
+        for (id, ts) in [("5:a", 5), ("6:a", 6), ("6:a:1", 6)] {
+            let m = text(chat, id, ts, id);
+            store.insert_message(&m, None).unwrap();
+            store.bump_chat_with(&m, 1).unwrap();
+        }
+        for id in ["6:a", "6:a:1"] {
+            store.set_expiry(chat, id, 60).unwrap();
+        }
+        assert_eq!(store.next_expiry().unwrap(), None);
+        store.start_expiry(chat, &["5:a".into(), "6:a".into()], 100).unwrap();
+        // Read again: the time that runs stays.
+        store.start_expiry(chat, &["6:a".into()], 130).unwrap();
+        assert_eq!(store.next_expiry().unwrap(), Some(160));
+        assert!(store.expired(159).unwrap().is_empty());
+        let over: Vec<String> = store.expired(160).unwrap().into_iter().map(|(k, _)| k.id).collect();
+        assert_eq!(over, ["6:a"]);
+
+        let found: Vec<String> = store.messages_with_id("6:a").unwrap().into_iter().map(|k| k.id).collect();
+        assert_eq!(found, ["6:a", "6:a:1"]);
+        for id in found {
+            store.delete_message(chat, &id).unwrap();
+        }
+        store.refresh_preview(chat).unwrap();
+        let c = store.chat(chat).unwrap().unwrap();
+        assert_eq!((c.preview.as_str(), c.last_ts), ("5:a", 5));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

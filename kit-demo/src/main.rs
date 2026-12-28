@@ -49,7 +49,7 @@ fn main() -> glib::ExitCode {
         start: |config| {
             let (demo, events) = backend::Demo::start(config, !asked_for("--plain"), !asked_for("--link"))?;
             if asked_for("--walk") {
-                walk::start(!asked_for("--plain"));
+                walk::start(!asked_for("--plain"), asked_for("--link"));
             }
             Ok((Arc::new(demo), events))
         },

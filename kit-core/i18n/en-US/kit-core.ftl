@@ -12,6 +12,8 @@ error-not-allowed = { $service } doesn’t allow you to do this.
 error-not-found = { $service } can’t find this. It may no longer exist.
 error-too-many = { $service } says that was too often. Wait a while.
 error-banned = { $service } has blocked your account for some time.
+error-only-admin = You are the only admin. Make someone else admin first.
+error-pins-full = No more chats can be pinned. Unpin another one first.
 error-changed = Someone else just changed this. Try again.
 error-sticker-store = { $service }’s sticker store isn’t working right now.
 error-media-expired = This file is no longer on { $service }’s servers.
@@ -39,6 +41,7 @@ error-file-gone = This file no longer exists on your computer.
 error-file-denied = Your computer doesn’t let { $app } use this file.
 error-file = Your computer couldn’t read or save this file.
 error-saved-data = { $app } can’t read or save its data on this computer.
+error-keyring = { $app } needs your desktop’s password storage, unlocked.
 error-sound = Your computer’s microphone or speakers don’t work.
 error-app = Something went wrong in { $app }.
 
