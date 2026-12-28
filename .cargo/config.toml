@@ -1,0 +1,5 @@
+[env]
+# whisper-rs-sys: use the Rust bindings to whisper.cpp it ships instead of
+# generating them, which needs libclang at build time. They are of whisper.cpp
+# 1.8.3, but nothing in them that is used differs in 1.9.5.
+WHISPER_DONT_GENERATE_BINDINGS = "1"

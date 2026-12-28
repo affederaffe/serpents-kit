@@ -1,0 +1,634 @@
+/* Message bubbles. Colours come from libadwaita's variables, so they follow
+   the system accent colour and light/dark style. */
+
+.bubble.outgoing {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 18%, var(--view-bg-color));
+}
+
+/* Hover-only controls beside a bubble: react, reply, edit, the menu. Visible
+   while their popover is open. */
+.msg-hover {
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+row:hover .msg-hover,
+.msg-hover.shown {
+  opacity: 1;
+}
+
+.msg-actions > button,
+.msg-actions > menubutton > button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+}
+
+/* Reactions: a pill floating over the bubble's lower edge. */
+.reaction-chip > button {
+  min-height: 0;
+  min-width: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background-color: var(--popover-bg-color);
+  box-shadow: 0 1px 3px alpha(black, 0.18);
+}
+.reaction-chip > button:hover {
+  background-image: image(alpha(currentColor, 0.06));
+}
+.reaction-chip.mine > button {
+  border-color: var(--accent-color);
+}
+.reaction-picker button.mine {
+  background-color: alpha(var(--accent-bg-color), 0.25);
+}
+
+/* Reply preview. */
+.quote {
+  padding: 4px 8px;
+  border-left: 4px solid var(--accent-color);
+  border-radius: 6px;
+  background-color: alpha(currentColor, 0.06);
+}
+.quote-sender {
+  color: var(--accent-color);
+}
+
+/* Voice notes and audio. */
+.media-play {
+  min-width: 40px;
+  min-height: 40px;
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+}
+.media-play:hover {
+  background-image: image(alpha(currentColor, 0.1));
+}
+.media-play:active {
+  background-image: image(alpha(black, 0.1));
+}
+.waveform {
+  color: var(--accent-color);
+}
+.speed-pill {
+  min-height: 0;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 0.8em;
+  font-weight: bold;
+  color: var(--accent-fg-color);
+  background-color: var(--accent-bg-color);
+}
+
+/* Videos. */
+.video-message {
+  border-radius: 8px;
+}
+.video-message.playing,
+.video-viewer {
+  background-color: black;
+}
+.big-play {
+  min-width: 52px;
+  min-height: 52px;
+}
+.media-badge {
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 0.8em;
+  font-weight: bold;
+}
+.video-controls {
+  padding: 2px 4px;
+  border-radius: 999px;
+  transition: opacity 150ms ease-out;
+}
+.video-message.running:not(:hover) .video-controls {
+  opacity: 0;
+}
+.video-controls scale highlight {
+  background-color: var(--accent-bg-color);
+}
+
+/* Photos */
+.image-message {
+  border-radius: 8px;
+}
+.image-message picture.blurred,
+.video-message picture.blurred,
+.sticker-message picture.blurred,
+.media-thumb picture.blurred {
+  filter: blur(4px);
+}
+
+/* Full-window media viewer */
+.lightbox {
+  background-color: rgb(0 0 0 / 0.96);
+  color: white;
+  animation: lightbox-in 160ms ease-out;
+}
+@keyframes lightbox-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.lightbox-header {
+  padding: 8px 10px 8px 18px;
+}
+.lightbox-header button {
+  color: white;
+}
+.lightbox-header button:checked {
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+}
+.lightbox-body {
+  margin: 0 12px;
+}
+.status-progress {
+  margin: 10px 18px 0;
+}
+.status-text {
+  font-size: 1.6em;
+  padding: 24px 80px;
+}
+.lightbox-nav {
+  min-width: 44px;
+  min-height: 44px;
+}
+.lightbox-caption {
+  padding: 10px 24px 18px;
+}
+.lightbox .video-controls scale highlight,
+.lightbox spinner {
+  color: var(--accent-color);
+}
+
+.phone-badge,
+.video-download {
+  padding: 8px 16px;
+  border-radius: 999px;
+}
+.phone-spinner {
+  padding: 8px;
+  border-radius: 999px;
+}
+.lightbox-hint {
+  padding: 8px 14px;
+  border-radius: 12px;
+}
+
+/* Message list (a recycling ListView): the list itself is see-through, so the
+   column and the space beside it (outside the 900 px clamp) share one colour.
+   ListView otherwise takes the lighter `view` background. */
+listview.message-list {
+  background: none;
+}
+
+/* Message list (a recycling ListView): rows are plain containers. */
+.message-list > row,
+.message-list > row:hover,
+.message-list > row:focus {
+  padding: 0;
+  background: none;
+  outline: none;
+}
+
+/* Floating "jump to the newest message" button over the message list. */
+.jump-to-bottom {
+  min-width: 42px;
+  min-height: 42px;
+  background-color: var(--popover-bg-color);
+  color: var(--accent-color);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.25), 0 0 0 1px var(--border-color);
+}
+.jump-to-bottom:hover {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 12%, var(--popover-bg-color));
+}
+
+/* The search bar: an entry, with the picture of the chat searched in it. */
+.search-bar {
+  border-radius: 9px;
+  background-color: color-mix(in srgb, currentColor 10%, transparent);
+}
+.search-bar:focus-within {
+  outline: 2px solid alpha(var(--accent-color), 0.5);
+  outline-offset: -2px;
+}
+.search-bar > entry.search,
+.search-bar > entry.search:focus-within {
+  background: none;
+  outline: none;
+  box-shadow: none;
+}
+.search-chip {
+  margin: 3px 0 3px 4px;
+  padding: 2px;
+  border-radius: 999px;
+  background-color: color-mix(in srgb, currentColor 12%, transparent);
+}
+.search-chip button {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  -gtk-icon-size: 12px;
+}
+
+/* The message a search led to, for a moment. */
+.message-list .found {
+  background-color: alpha(var(--accent-bg-color), 0.2);
+  border-radius: 12px;
+  transition: background-color 200ms ease-out;
+}
+
+/* How many messages are unread, in the chat list and on that button: round
+   with one digit, wider with more. */
+.unread-badge {
+  min-width: 8px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.8em;
+  font-weight: bold;
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+}
+
+/* Contact and group info */
+.info-action {
+  padding-left: 18px;
+  padding-right: 18px;
+}
+.info-about {
+  margin: 2px 4px;
+}
+.media-thumb {
+  border-radius: 8px;
+  background-color: color-mix(in srgb, currentColor 8%, transparent);
+}
+.media-thumb-mark {
+  padding: 6px;
+  border-radius: 999px;
+}
+
+/* Message status: a circle sent, two delivered, two filled in the accent colour read. */
+.ticks.pending,
+.ticks.sent,
+.ticks.delivered {
+  opacity: 0.6;
+}
+.ticks.read {
+  color: var(--accent-color);
+}
+.ticks.failed {
+  color: var(--error-color);
+}
+
+/* The media viewer over an open dialog: a window-sized dialog of its own. */
+dialog.lightbox-dialog > .dialog-host > sheet,
+dialog.lightbox-dialog sheet,
+dialog.lightbox-dialog floating-sheet {
+  background: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* Stickers: no bubble behind them; the panel's grid. */
+.bubble.sticker,
+.bubble.sticker.outgoing {
+  background: none;
+  box-shadow: none;
+  border: none;
+}
+.sticker-item {
+  padding: 2px;
+}
+
+/* The composer: a rounded field that grows with its text. */
+.composer-box {
+  border-radius: 18px;
+  background-color: alpha(currentColor, 0.08);
+}
+.composer-box > textview,
+.composer-box textview.composer-text,
+.composer-box textview.composer-text > text {
+  background: none;
+}
+/* The scrollbar's usual minimum length would make a one-line box taller. */
+.composer-box > scrollbar.vertical,
+.composer-box > scrollbar.vertical slider {
+  min-height: 12px;
+}
+.composer-box:focus-within {
+  outline: 2px solid alpha(var(--accent-color), 0.5);
+  outline-offset: -2px;
+}
+
+/* The message being replied to: framed in the list and quoted above the composer. */
+.bubble.replying {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 1px;
+}
+.composer-quote {
+  padding: 6px 10px;
+}
+
+/* Call log: missed calls in red. */
+row.missed-call .title {
+  color: var(--error-color);
+}
+
+/* Polls: a slim bar per option with its share of the votes. */
+progressbar.poll-bar > trough,
+progressbar.poll-bar > trough > progress {
+  min-height: 6px;
+  border-radius: 3px;
+}
+progressbar.poll-bar > trough > progress {
+  background-color: var(--accent-bg-color);
+}
+button.poll-votes {
+  margin-top: 4px;
+}
+
+/* The chat list's "typing…" in place of the last message. */
+label.typing {
+  color: var(--accent-color);
+  font-style: italic;
+}
+
+/* Over a blurred video: as dark as the photos' size badge (a flat `osd` button
+   is nearly transparent until hovered). */
+button.video-download {
+  background-color: rgb(0 0 0 / 0.65);
+  color: white;
+}
+button.video-download:hover {
+  background-color: rgb(0 0 0 / 0.75);
+}
+
+/* View-once media: its symbol, in the accent colour until opened. */
+.view-once-icon.unopened {
+  color: var(--accent-color);
+}
+label.view-once-opened {
+  font-style: italic;
+}
+
+/* The join dialog's "+250" after the members' pictures. */
+label.member-count {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.1);
+}
+
+/* System messages ("Anna added Ben"): a small pill between the messages. */
+label.system-message {
+  padding: 4px 12px;
+  border-radius: 8px;
+  font-size: 0.9em;
+  background-color: color-mix(in srgb, var(--view-bg-color) 85%, transparent);
+  color: color-mix(in srgb, currentColor 75%, transparent);
+  box-shadow: 0 1px 1px alpha(black, 0.08);
+}
+
+/* A call's line in a chat: a flat button the size of its text. */
+button.call-line {
+  padding: 2px 4px;
+  min-height: 0;
+}
+
+/* The call's video stage: the other person's picture on black, rounded. */
+.call-video {
+  background-color: black;
+  border-radius: 12px;
+}
+
+.call-video-note {
+  color: white;
+  opacity: 0.8;
+}
+
+.call-name-chip {
+  color: white;
+  background-color: rgb(0 0 0 / 0.5);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-weight: bold;
+}
+
+.call-reaction {
+  font-size: 72px;
+  text-shadow: 0 2px 8px rgb(0 0 0 / 0.5);
+}
+
+/* A voice note's transcript, under its player. */
+label.transcript {
+  padding: 0 4px;
+}
+
+/* A chat's own background picture, small, in its info. */
+picture.chat-background-preview {
+  border-radius: 6px;
+}
+
+/* The call, floating over the window: a card with a title bar to drag it by
+   and a corner to resize it. */
+.call-panel {
+  background-color: var(--window-bg-color);
+  border-radius: 14px;
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.35), 0 0 0 1px var(--border-color);
+}
+
+.call-panel-header {
+  padding: 6px 6px 0 16px;
+}
+
+.call-panel-grip {
+  min-width: 18px;
+  min-height: 18px;
+  background-image: linear-gradient(135deg, transparent 55%, alpha(currentColor, 0.35) 55%);
+}
+
+/* Our own reaction, in the corner of our video. */
+.call-own-reaction {
+  font-size: 44px;
+  text-shadow: 0 2px 6px rgb(0 0 0 / 0.5);
+}
+
+/* A label over some rows of a list ("Your groups"): only as high as its text
+   (libadwaita's rows are at least 36px) and close to the rows it names, with
+   the space above, towards the ones it does not. */
+.tree-line {
+  margin: 4px 12px;
+}
+.navigation-sidebar > row.section-label {
+  min-height: 0;
+  margin-top: 8px;
+  margin-bottom: 0;
+}
+
+/* Density (Settings → Appearance): the window's class sets the spacing. The
+   standard one leaves libadwaita's own header bars, rows and menus alone. */
+window {
+  --chat-row-space: 6px;
+  --community-row-space: 4px;
+  --group-row-space: 3px;
+  --message-space: 3px;
+  --message-side-space: 24px;
+  --bubble-padding: 6px 10px;
+  --day-space: 12px;
+  --composer-space: 6px;
+}
+window.compact {
+  --chat-row-space: 2px;
+  --community-row-space: 1px;
+  --group-row-space: 1px;
+  --message-space: 1px;
+  --message-side-space: 16px;
+  --bubble-padding: 3px 8px;
+  --day-space: 8px;
+  --composer-space: 3px;
+}
+window.spacious {
+  --chat-row-space: 10px;
+  --community-row-space: 7px;
+  --group-row-space: 6px;
+  --message-space: 6px;
+  --message-side-space: 32px;
+  --bubble-padding: 9px 14px;
+  --day-space: 18px;
+  --composer-space: 10px;
+}
+.chat-row {
+  margin-top: var(--chat-row-space);
+  margin-bottom: var(--chat-row-space);
+}
+.community-row {
+  margin-top: var(--community-row-space);
+  margin-bottom: var(--community-row-space);
+}
+.group-row {
+  margin-top: var(--group-row-space);
+  margin-bottom: var(--group-row-space);
+}
+.message-row {
+  margin-top: var(--message-space);
+  margin-bottom: var(--message-space);
+  margin-left: var(--message-side-space);
+  margin-right: var(--message-side-space);
+}
+label.system-message {
+  margin-top: calc(var(--message-space) + 1px);
+  margin-bottom: calc(var(--message-space) + 1px);
+}
+.bubble-content {
+  padding: var(--bubble-padding);
+}
+.day-label {
+  margin-top: var(--day-space);
+  margin-bottom: 4px;
+}
+.composer {
+  margin-top: var(--composer-space);
+  margin-bottom: var(--composer-space);
+}
+
+window.compact headerbar {
+  min-height: 40px;
+}
+window.compact headerbar > windowhandle > box {
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+window.compact .navigation-sidebar > row:not(.section-label) {
+  min-height: 30px;
+}
+window.compact row > box.header {
+  min-height: 40px;
+}
+window.compact row > box.header > box.title {
+  margin-top: 3px;
+  margin-bottom: 3px;
+  border-spacing: 1px;
+}
+window.compact row.button > box {
+  min-height: 34px;
+}
+window.compact preferencespage > scrolledwindow > viewport > clamp > box {
+  margin-top: 12px;
+  margin-bottom: 12px;
+  border-spacing: 14px;
+}
+window.compact popover.menu modelbutton {
+  min-height: 26px;
+}
+
+window.spacious headerbar {
+  min-height: 54px;
+}
+window.spacious headerbar > windowhandle > box {
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+window.spacious .navigation-sidebar > row:not(.section-label) {
+  min-height: 44px;
+}
+window.spacious row > box.header {
+  min-height: 60px;
+}
+window.spacious row > box.header > box.title {
+  margin-top: 10px;
+  margin-bottom: 10px;
+}
+window.spacious row.button > box {
+  min-height: 50px;
+}
+window.spacious preferencespage > scrolledwindow > viewport > clamp > box {
+  border-spacing: 30px;
+}
+window.spacious popover.menu modelbutton {
+  min-height: 40px;
+}
+
+/* Theme settings: as the system, light or dark, as GNOME's applications have it. */
+.style-switch {
+  margin: 9px 0;
+}
+.style-switch checkbutton {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1px var(--border-color);
+  outline-offset: 2px;
+}
+.style-switch checkbutton:checked {
+  box-shadow: inset 0 0 0 2px var(--accent-bg-color);
+}
+.style-switch checkbutton.system {
+  background-image: linear-gradient(to bottom right, white 49.9%, #222226 50.1%);
+}
+.style-switch checkbutton.light {
+  background-color: white;
+}
+.style-switch checkbutton.dark {
+  background-color: #222226;
+}
+/* The check button's own mark: the circle takes its place. */
+.style-switch checkbutton > radio {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+  -gtk-icon-source: none;
+}
+.style-switch image {
+  padding: 3px;
+  border-radius: 999px;
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+}

@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["kit-core", "kit-gtk", "kit-demo"]
+default-members = ["kit-demo"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.95"
+repository = "https://github.com/affederaffe/messenger-kit"
+
+[workspace.dependencies]
+kit-core = { path = "kit-core" }
+kit-gtk = { path = "kit-gtk" }
+async-channel = "2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gtk = { package = "gtk4", version = "0.11", features = ["v4_18"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_7"] }
+
+# whisper-rs from its repository, with whisper.cpp 1.9.5: the release's 1.8.3
+# does not build for the graphics chip with shaderc 2026.5. Pull request 284;
+# back to a release once there is one with it. Cargo reads this only in the
+# program's own workspace: apps need the same lines.
+[patch.crates-io]
+whisper-rs = { git = "https://codeberg.org/tazz4843/whisper-rs.git", rev = "refs/pull/284/head" }
+whisper-rs-sys = { git = "https://codeberg.org/tazz4843/whisper-rs.git", rev = "refs/pull/284/head" }
+
+# Loading every country's phone number rules takes half a second otherwise, on
+# each start of a debug build. For apps, too, as above.
+[profile.dev.package]
+phonenumber = { opt-level = 3 }
+postcard = { opt-level = 3 }
+regex-automata = { opt-level = 3 }
+regex-syntax = { opt-level = 3 }
