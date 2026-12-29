@@ -1,18 +1,18 @@
 [workspace]
 resolver = "3"
-members = ["kit-core", "kit-gtk", "kit-demo"]
-default-members = ["kit-demo"]
+members = ["serpents-core", "serpents-gtk", "serpents-demo"]
+default-members = ["serpents-demo"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.95"
-repository = "https://github.com/affederaffe/messenger-kit"
+repository = "https://github.com/affederaffe/serpents-kit"
 
 [workspace.dependencies]
-kit-core = { path = "kit-core" }
-kit-gtk = { path = "kit-gtk" }
+serpents-core = { path = "serpents-core" }
+serpents-gtk = { path = "serpents-gtk" }
 async-channel = "2"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }

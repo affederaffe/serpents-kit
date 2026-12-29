@@ -1,0 +1,25 @@
+[package]
+name = "serpents-core"
+description = "What messengers have in common: data types, a local database, themes, and the interface to the UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-channel = { workspace = true }
+async-trait = "0.1"
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+diesel = { version = "2.4", default-features = false, features = ["sqlite", "32-column-tables", "without-deprecated"] }
+diesel_migrations = { version = "2.4", default-features = false, features = ["sqlite"] }
+mime_guess = "2"
+directories = "6"
+toml = "1.2"
+phonenumber = "0.3.10"
+base64 = "0.22"
+i18n-embed = { version = "0.16.0", features = ["fluent-system", "desktop-requester"] }
+i18n-embed-fl = "0.10.1"
+rust-embed = "8.14.0"

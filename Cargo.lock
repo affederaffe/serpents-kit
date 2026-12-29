@@ -1914,73 +1914,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kit-core"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "async-trait",
- "base64 0.22.1",
- "diesel",
- "diesel_migrations",
- "directories",
- "i18n-embed",
- "i18n-embed-fl",
- "log",
- "mime_guess",
- "phonenumber",
- "rust-embed",
- "serde",
- "serde_json",
- "toml 1.2.3+spec-1.1.0",
-]
-
-[[package]]
-name = "kit-demo"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "async-trait",
- "image",
- "kit-core",
- "kit-gtk",
- "libadwaita",
-]
-
-[[package]]
-name = "kit-gtk"
-version = "0.1.0"
-dependencies = [
- "ashpd",
- "async-channel",
- "env_logger 0.11.12",
- "gio",
- "glib-unix",
- "gstreamer",
- "gstreamer-app",
- "gstreamer-video",
- "gtk4",
- "i18n-embed",
- "i18n-embed-fl",
- "icu_datetime",
- "icu_locale_core",
- "image",
- "kit-core",
- "libadwaita",
- "linkify",
- "log",
- "lru",
- "qrcode",
- "rust-embed",
- "serde",
- "serde_json",
- "sha2",
- "transcribe-rs",
- "ureq",
- "whisper-rs",
- "whisper-rs-sys",
-]
-
-[[package]]
 name = "kstring"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2833,6 +2766,74 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "serpents-core"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "async-trait",
+ "base64 0.22.1",
+ "diesel",
+ "diesel_migrations",
+ "directories",
+ "i18n-embed",
+ "i18n-embed-fl",
+ "log",
+ "mime_guess",
+ "phonenumber",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "serpents-demo"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "async-trait",
+ "image",
+ "libadwaita",
+ "serpents-core",
+ "serpents-gtk",
+]
+
+[[package]]
+name = "serpents-gtk"
+version = "0.1.0"
+dependencies = [
+ "ashpd",
+ "async-channel",
+ "env_logger 0.11.12",
+ "gio",
+ "glib-unix",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-video",
+ "gtk4",
+ "i18n-embed",
+ "i18n-embed-fl",
+ "icu_datetime",
+ "icu_locale_core",
+ "image",
+ "libadwaita",
+ "linkify",
+ "log",
+ "lru",
+ "mime_guess",
+ "qrcode",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "serpents-core",
+ "sha2",
+ "transcribe-rs",
+ "ureq",
+ "whisper-rs",
+ "whisper-rs-sys",
 ]
 
 [[package]]

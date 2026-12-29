@@ -1,4 +1,4 @@
-# messenger-kit – a GTK4/libadwaita UI for messengers
+# serpents-kit – a GTK4/libadwaita UI for messengers
 
 The UI of [Natter](https://github.com/affederaffe/natter), without WhatsApp: an app
 brings the service, the kit shows it. What a service does not have (channels,
@@ -6,11 +6,11 @@ calls, stickers, …) is not shown.
 
 **Status: alpha.** The interface changes with the apps that use it.
 
-| Crate      | Role |
-|------------|------|
-| `kit-core` | What messengers have in common: data types, events, errors, themes, the local database, and the interface to the UI (`backend.rs`) |
-| `kit-gtk`  | The UI, GTK4 + libadwaita, for any backend |
-| `kit-demo` | `kit-gtk` with made-up chats and no account, to try and test it |
+| Crate           | Role |
+|-----------------|------|
+| `serpents-core` | What messengers have in common: data types, events, errors, themes, the local database, and the interface to the UI (`backend.rs`) |
+| `serpents-gtk`  | The UI, GTK4 + libadwaita, for any backend |
+| `serpents-demo` | `serpents-gtk` with made-up chats and no account, to try and test it |
 
 ## Build and test
 
@@ -23,25 +23,25 @@ tools/walk.sh [folder]            # tries the whole UI on an invisible screen, w
 Needed: Rust ≥ 1.95, `cmake`, a C++ compiler, the Vulkan and SPIR-V headers and
 `glslc` (shaderc), and the development files of `gtk4` ≥ 4.18, `libadwaita` ≥ 1.7 and
 `gstreamer` with its base plugins; `mutter` and `dbus` for `tools/walk.sh`. Without
-Vulkan, turn off the feature `vulkan` of `kit-gtk`; without `transcription`, voice notes
+Vulkan, turn off the feature `vulkan` of `serpents-gtk`; without `transcription`, voice notes
 cannot be turned into text and `cmake` and the C++ compiler are not needed either.
 
 ## Using it in an app
 
 ```toml
 [dependencies]
-kit-core = { git = "https://github.com/affederaffe/messenger-kit.git" }
-kit-gtk = { git = "https://github.com/affederaffe/messenger-kit.git" }
+serpents-core = { git = "https://github.com/affederaffe/serpents-kit.git" }
+serpents-gtk = { git = "https://github.com/affederaffe/serpents-kit.git" }
 ```
 
-`Cargo.lock` keeps the commit; `cargo update kit-core kit-gtk` takes the latest one.
+`Cargo.lock` keeps the commit; `cargo update serpents-core serpents-gtk` takes the latest one.
 
-1. Implement `kit_core::service::Service`: what the app and the service are
+1. Implement `serpents_core::service::Service`: what the app and the service are
    called, and what the service's addresses mean. Set it before anything else
-   (`kit_core::service::set`).
-2. Implement `kit_core::backend::Backend`, and those of the optional traits beside
+   (`serpents_core::service::set`).
+2. Implement `serpents_core::backend::Backend`, and those of the optional traits beside
    it (`Groups`, `Calls`, `Stickers`, …) that the service has something for.
-3. Call `kit_gtk::run` with an `App`: ID, version, links, a few texts, and how the
+3. Call `serpents_gtk::run` with an `App`: ID, version, links, a few texts, and how the
    backend starts.
 4. Copy the lines under `[patch.crates-io]` in `Cargo.toml` and `.cargo/config.toml`
    to the app's own: Cargo ignores those of dependencies.
@@ -49,13 +49,13 @@ kit-gtk = { git = "https://github.com/affederaffe/messenger-kit.git" }
    `<prefix>/share/icons/hicolor/symbolic/apps/<app ID>-<file name>`, beside the app's
    own icon.
 
-`kit-demo` is a complete example.
+`serpents-demo` is a complete example.
 
 ## Database
 
 What the UI shows is kept in one SQLite file, accessed with
 [Diesel](https://diesel.rs): the tables are declared in
-`kit-core/src/store/schema.rs`, the queries in `kit-core/src/store.rs`. Keys and the
+`serpents-core/src/store/schema.rs`, the queries in `serpents-core/src/store.rs`. Keys and the
 like are the backend's business, in a database of its own.
 
 Speech models are large, so all apps share them: they are in
@@ -66,7 +66,7 @@ none removes one that another needs. A Flatpak needs
 
 The kit is in development: nothing is kept compatible with databases or settings
 of earlier versions. To change the tables, edit
-`kit-core/migrations/0001_initial/up.sql` and `schema.rs`; the apps then have to be
+`serpents-core/migrations/0001_initial/up.sql` and `schema.rs`; the apps then have to be
 linked again. With the first release of an app this ends: from then on every
 change is a new migration.
 
@@ -104,12 +104,12 @@ the app does not know are ignored. Pictures may be JPEG, PNG or WebP, up to 20 M
 ## Translations
 
 All text comes from [Fluent](https://projectfluent.org) catalogues, loaded with
-`i18n-embed` and built into the binary: `kit-gtk/i18n/en-US/kit-gtk.ftl` (the UI) and
-`kit-core/i18n/en-US/kit-core.ftl` (message previews, privacy settings, errors). `{ $app }`
+`i18n-embed` and built into the binary: `serpents-gtk/i18n/en-US/serpents-gtk.ftl` (the UI) and
+`serpents-core/i18n/en-US/serpents-core.ftl` (message previews, privacy settings, errors). `{ $app }`
 and `{ $service }` stand for the names the app gives.
 
 To translate, copy these files to `i18n/<language>/` beside them (for example
-`kit-gtk/i18n/de/kit-gtk.ftl`) and translate the values, never the ids. Without a
+`serpents-gtk/i18n/de/serpents-gtk.ftl`) and translate the values, never the ids. Without a
 translation, English is shown. Plural forms and other variants use Fluent selectors
 (`{ $count -> [one] … *[other] … }`); the `format-*` messages are strftime patterns for
 times. The dates between messages need no translation: ICU writes them in the app's

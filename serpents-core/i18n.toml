@@ -1,0 +1,7 @@
+fallback_language = "en-US"
+
+[fluent]
+assets_dir = "i18n"
+# Said here, as the name of the crate is not always the same: `cargo vendor`, which the
+# Flatpaks need, turns the dash into an underscore.
+domain = "serpents-core"

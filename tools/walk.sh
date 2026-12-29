@@ -1,12 +1,12 @@
 #!/bin/sh
-# Tries the UI with made-up chats (kit-demo --walk), once with all optional
+# Tries the UI with made-up chats (serpents-demo --walk), once with all optional
 # features, once without, and once from the linking on, on a screen of its own
 # that nobody sees. Needs
 # mutter and dbus. With a folder as argument, pictures of it are saved there.
 set -eu
 cd "$(dirname "$0")/.."
-cargo build -p kit-demo ${CARGOFLAGS:-}
-demo=${CARGO_TARGET_DIR:-target}/debug/kit-demo
+cargo build -p serpents-demo ${CARGOFLAGS:-}
+demo=${CARGO_TARGET_DIR:-target}/debug/serpents-demo
 dir=$(mktemp -d)
 trap 'rm -r "${dir:?}"' EXIT
 mkdir -m 700 "$dir/run"
