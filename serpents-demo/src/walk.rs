@@ -1090,13 +1090,29 @@ async fn walk(all: bool) {
     check("an answer", shows(&w, "Sounds good!").await);
     edit(&w, "A line from the walk", "Another line").await;
     check("edited", shows(&w, "edited").await && label(&w, "A line from the walk").is_none());
-    let edits = |of: &gtk::Label| {
+    // Beside a message.
+    let beside = |of: &gtk::Label, icon: &str| {
         let mut row = of.parent();
         while let Some(r) = row.clone().filter(|r| !r.has_css_class("message-row")) {
             row = r.parent();
         }
-        all_of_hidden::<gtk::Button>(&row.expect("its row")).iter().any(|b| b.icon_name().is_some_and(|i| i == "document-edit-symbolic"))
+        all_of_hidden::<gtk::Button>(&row.expect("its row")).into_iter().find(|b| b.icon_name().is_some_and(|i| i == icon) && b.has_css_class("circular"))
     };
+    let edits = |of: &gtk::Label| beside(of, "document-edit-symbolic").is_some();
+    let download = |of: &gtk::Label| beside(of, "folder-download-symbolic");
+    let list = download(&label(&w, "Packing list.txt").expect("a file"));
+    check("files can be downloaded, texts cannot", list.is_some() && download(&by_the_door(&w)).is_none());
+    if let Some(b) = list {
+        let windows = gtk::Window::list_toplevels().len();
+        b.emit_clicked();
+        pause(1_500).await;
+        let asks = gtk::Window::list_toplevels();
+        check("where to is asked", asks.len() > windows && b.is_sensitive());
+        for chooser in asks.into_iter().filter_map(|t| t.downcast::<gtk::Window>().ok()).filter(|t| t.transient_for().is_some()) {
+            chooser.close();
+        }
+        pause(500).await;
+    }
     check("an old message is not edited any more", !edits(&by_the_door(&w)) && edits(&label(&w, "Another line").expect("our message")));
     record(&w).await;
     widths(&w).await;

@@ -2623,8 +2623,8 @@ fn send_reaction(ui: &Rc<Ui>, key: &MsgKey, emoji: &str) {
 
 /// Smiley next to the bubble (on hover): quick reactions plus the full
 /// emoji chooser. Choosing your current reaction again removes it.
-/// Beside the bubble, while the pointer is over the message: react, reply,
-/// edit (our own), and the message's menu.
+/// Beside the bubble, while the pointer is over the message: react, reply, download (a
+/// file), edit (our own), and the message's menu.
 fn message_actions(ui: &Rc<Ui>, m: &ChatMessage, reacts: bool, menu: gio::Menu) -> gtk::Box {
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bar.set_valign(gtk::Align::Center);
@@ -2646,6 +2646,9 @@ fn message_actions(ui: &Rc<Ui>, m: &ChatMessage, reacts: bool, menu: gio::Menu) 
         }
     ));
     bar.append(&reply);
+    if has_file(m) {
+        bar.append(&save_button(ui, m, &bar));
+    }
     if ui.backend.can_edit(m) {
         let edit = gtk::Button::from_icon_name("document-edit-symbolic");
         edit.set_tooltip_text(Some(&fl!("edit")));
@@ -2685,6 +2688,64 @@ fn message_actions(ui: &Rc<Ui>, m: &ChatMessage, reacts: bool, menu: gio::Menu) 
         button = b.next_sibling();
     }
     bar
+}
+
+/// Whether a message has a file that one may keep: not one to be seen once.
+fn has_file(m: &ChatMessage) -> bool {
+    m.content.is_media() && !m.content.is_view_once()
+}
+
+/// A message's file, downloaded if it is not here yet.
+fn fetch_file(ui: &Ui, m: &ChatMessage) -> impl Future<Output = serpents_core::Result<std::path::PathBuf>> + 'static {
+    let (backend, key) = (ui.backend.clone(), m.key.clone());
+    async move { backend.download_media(&key).await }
+}
+
+/// Asks where a message's file is to be kept.
+fn save_file(ui: &Rc<Ui>, m: &ChatMessage, path: &std::path::Path) {
+    let name = match &m.content {
+        Content::Document { file_name, .. } if !file_name.is_empty() => Some(file_name.as_str()),
+        _ => None,
+    };
+    util::save_as(ui, path, name);
+}
+
+/// Downloads a message's file, and asks where to keep it.
+fn save_button(ui: &Rc<Ui>, m: &ChatMessage, bar: &gtk::Box) -> gtk::Button {
+    let button = gtk::Button::from_icon_name("folder-download-symbolic");
+    button.set_tooltip_text(Some(&fl!("download")));
+    util::tint(&button, "teal");
+    button.connect_clicked(glib::clone!(
+        #[weak] ui,
+        #[strong] m,
+        #[weak] bar,
+        move |b| {
+            // Large files, or those only the phone has, take a while.
+            b.set_sensitive(false);
+            b.set_child(Some(&adw::Spinner::new()));
+            bar.add_css_class("shown");
+            glib::spawn_future_local(glib::clone!(
+                #[strong] ui,
+                #[strong] m,
+                #[weak] b,
+                #[weak] bar,
+                async move {
+                    let file = fetch_file(&ui, &m).await;
+                    b.set_icon_name("folder-download-symbolic");
+                    b.set_sensitive(true);
+                    bar.remove_css_class("shown");
+                    match file {
+                        Ok(path) => save_file(&ui, &m, &path),
+                        Err(e) => {
+                            log::warn!("no file to save: {}", e.detail());
+                            ui.toast(e.message());
+                        }
+                    }
+                }
+            ));
+        }
+    ));
+    button
 }
 
 fn react_button(ui: &Rc<Ui>, m: &ChatMessage, bar: &gtk::Box) -> gtk::MenuButton {
@@ -3371,7 +3432,7 @@ fn attach_message_menu(ui: &Rc<Ui>, row: &gtk::Widget, anchor: &gtk::Box, m: &Ch
     if ui.backend.stars().is_some() {
         menu.append(Some(&if m.starred { fl!("unstar") } else { fl!("star") }), Some("msg.star"));
     }
-    if m.content.is_media() && !view_once {
+    if has_file(m) {
         menu.append(Some(&fl!("save-attachment")), Some("msg.save"));
     }
     if ui.backend.can_edit(m) {
@@ -3454,17 +3515,10 @@ fn attach_message_menu(ui: &Rc<Ui>, row: &gtk::Widget, anchor: &gtk::Box, m: &Ch
         ), |_, _| {});
     }));
     add("save", Box::new(|ui, m| {
-        let key = m.key.clone();
-        let name = match &m.content {
-            Content::Document { file_name, .. } if !file_name.is_empty() => Some(file_name.clone()),
-            _ => None,
-        };
-        ui.spawn(glib::clone!(
-            #[strong(rename_to = backend)] ui.backend,
-            async move { backend.download_media(&key).await }
-        ), move |ui, path| {
-            util::save_as(ui, &path, name.as_deref());
-        });
+        ui.spawn(fetch_file(ui, m), glib::clone!(
+            #[strong] m,
+            move |ui, path| save_file(ui, &m, &path)
+        ));
     }));
     add("edit", Box::new(|ui, m| ui.chat.start_edit(ui, m)));
     add("cancel-event", Box::new(|ui, m| {
