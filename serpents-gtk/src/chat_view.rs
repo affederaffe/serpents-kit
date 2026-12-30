@@ -12,7 +12,10 @@ use serpents_core::info::ME;
 use serpents_core::{ChatActivity, ChatKind, ChatMessage, Content, MsgKey, PinDuration, StyledRange};
 
 use crate::composer::Composer;
-use crate::{Ui, dialogs, recorder::Recorder, util};
+use crate::{Ui, dialogs, util};
+use crate::edit_bubble::EditBubble;
+use crate::recorder::{Meter, Recorder};
+use crate::slide::Slide;
 use crate::i18n::fl;
 
 /// Messages put into the list on opening, and added per step when scrolling up.
@@ -76,7 +79,10 @@ type Typers = HashMap<String, (ChatActivity, i64)>;
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
 pub struct ChatView {
-    pub page: adw::NavigationPage,
+    pub root: adw::ToolbarView,
+    pub header: adw::HeaderBar,
+    /// To the chat list, where only one of the two is shown.
+    pub back: gtk::Button,
     title: ChatTitle,
     header_avatar: gtk::Box,
     call_button: gtk::Button,
@@ -94,10 +100,22 @@ pub struct ChatView {
     view: gtk::ListView,
     channel_list: gtk::ListBox,
     banner: gtk::Revealer,
+    /// Below the messages: where one writes, and what belongs to that.
+    pub bottom: gtk::Box,
+    /// Behind the messages; `themes` says what.
+    pub backdrop: crate::backdrop::Backdrop,
     banner_title: gtk::Label,
     banner_text: gtk::Label,
     entry: Composer,
-    record: gtk::ToggleButton,
+    record: gtk::Button,
+    /// Around it: it slides to the other end of the text box while recording.
+    record_place: Slide,
+    /// What there is to add to a message; not while recording.
+    tools: gtk::Box,
+    /// In the place of the text box while recording.
+    meter: Meter,
+    /// Ends a recording without sending it.
+    discard: gtk::Button,
     composer: gtk::Box,
     /// The commands of the menu for files.
     composer_actions: gio::SimpleActionGroup,
@@ -136,8 +154,10 @@ pub struct ChatView {
     settled: Rc<Cell<bool>>,
     current: RefCell<Option<String>>,
     reply_to: RefCell<Option<MsgKey>>,
-    edit_target: RefCell<Option<MsgKey>>,
-    recorder: RefCell<Option<Recorder>>,
+    /// The message being edited has its own text box.
+    editing: RefCell<glib::WeakRef<EditBubble>>,
+    /// What is being recorded, and for which chat.
+    recorder: RefCell<Option<(Recorder, String)>>,
     /// Our own typing: the chat we told we are typing, and when we last did.
     typing_to: RefCell<Option<(String, i64)>>,
     /// Tells that chat we stopped, once typing has paused for a while.
@@ -289,6 +309,9 @@ impl ChatView {
         // A box around it: whether there is something to show is decided within.
         let roomy = [gtk::Box::default(), gtk::Box::default()];
         roomy[0].append(&header_avatar);
+        let back = gtk::Button::from_icon_name("go-previous-symbolic");
+        back.set_tooltip_text(Some(&fl!("back")));
+        header.pack_start(&back);
         header.pack_start(&roomy[0]);
         header.pack_start(&title.root);
         let call_button = gtk::Button::from_icon_name("call-start-symbolic");
@@ -383,7 +406,11 @@ impl ChatView {
         let emoji = gtk::MenuButton::builder().icon_name("face-smile-symbolic").popover(&emoji_chooser).tooltip_text(fl!("emoji")).build();
         let sticker_button = gtk::MenuButton::builder().icon_name(crate::stickers::icon()).tooltip_text(fl!("stickers")).visible(backend.stickers().is_some()).build();
         let entry = Composer::new(&fl!("type-a-message"));
-        let record = gtk::ToggleButton::builder().icon_name("audio-input-microphone-symbolic").tooltip_text(fl!("record-voice-message")).build();
+        let record = gtk::Button::builder().icon_name("audio-input-microphone-symbolic").tooltip_text(fl!("record-voice-message")).build();
+        let record_place = Slide::new(&record);
+        let meter = Meter::new();
+        let discard = gtk::Button::builder().icon_name("user-trash-symbolic").tooltip_text(fl!("discard-recording")).visible(false).build();
+        discard.add_css_class("circular");
         let send = gtk::Button::from_icon_name(&crate::icon("send"));
         send.add_css_class("suggested-action");
         send.add_css_class("circular");
@@ -399,12 +426,16 @@ impl ChatView {
         // what was around it from the beginning.
         let composer_actions = gio::SimpleActionGroup::new();
         composer.insert_action_group("composer", Some(&composer_actions));
-        for w in [attach.upcast_ref::<gtk::Widget>(), emoji.upcast_ref(), sticker_button.upcast_ref(), entry.root.upcast_ref(), record.upcast_ref(), send.upcast_ref()] {
+        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        for w in [tools.upcast_ref::<gtk::Widget>(), entry.root.upcast_ref(), meter.root.upcast_ref(), record_place.upcast_ref(), discard.upcast_ref(), send.upcast_ref()] {
             // Buttons stay at the bottom while the text box grows.
             if w != entry.root.upcast_ref::<gtk::Widget>() {
                 w.set_valign(gtk::Align::End);
             }
             composer.append(w);
+        }
+        for w in [attach.upcast_ref::<gtk::Widget>(), emoji.upcast_ref(), sticker_button.upcast_ref()] {
+            tools.append(w);
         }
         let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
         bottom.append(&banner);
@@ -446,9 +477,11 @@ impl ChatView {
             .can_target(false)
             .build();
         let list_area = gtk::Overlay::new();
-        // A theme's background colour and picture.
-        list_area.add_css_class("chat-backdrop");
-        list_area.set_child(Some(&scroller));
+        // A theme's background colour and picture, or the chat's own.
+        let backdrop = crate::backdrop::Backdrop::new();
+        list_area.set_child(Some(&backdrop.widget));
+        list_area.add_overlay(&scroller);
+        list_area.set_measure_overlay(&scroller, true);
         list_area.add_overlay(&jump);
         // While files are dragged over the chat.
         let drop_hint = gtk::Label::builder().label(fl!("drop-to-attach")).wrap(true).justify(gtk::Justification::Center).visible(false).can_target(false).build();
@@ -518,15 +551,14 @@ impl ChatView {
         stack.add_named(&chat_box, Some("chat"));
         stack.add_named(&channel_scroller, Some("channel"));
 
-        let toolbar = adw::ToolbarView::new();
-        // The open chat's theme applies within (see `themes`).
-        toolbar.add_css_class("kit-chat");
-        toolbar.add_top_bar(&header);
-        toolbar.set_content(Some(&stack));
-        let page = adw::NavigationPage::new(&toolbar, &fl!("chat"));
+        let root = adw::ToolbarView::new();
+        root.add_top_bar(&header);
+        root.set_content(Some(&stack));
 
         let view = Self {
-            page,
+            root,
+            header,
+            back,
             title,
             header_avatar,
             call_button,
@@ -539,10 +571,16 @@ impl ChatView {
             view,
             channel_list,
             banner,
+            bottom,
+            backdrop,
             banner_title,
             banner_text,
             entry,
             record,
+            record_place,
+            tools,
+            meter,
+            discard,
             composer,
             composer_actions,
             drop_area: chat_box.clone(),
@@ -565,7 +603,7 @@ impl ChatView {
             settled: Rc::new(Cell::new(false)),
             current: RefCell::new(None),
             reply_to: RefCell::new(None),
-            edit_target: RefCell::new(None),
+            editing: RefCell::default(),
             recorder: RefCell::new(None),
             typing_to: RefCell::new(None),
             typing_pause: RefCell::new(None),
@@ -597,6 +635,7 @@ impl ChatView {
         self.connect_message_list(ui);
         self.request.connect(ui);
         crate::drop::connect(ui, &self.drop_area, &self.drop_hint);
+        crate::drop::connect_paste(ui, self.entry.view());
         crate::stickers::attach_panel(ui, &self.sticker_button);
         self.entry.connect_send(glib::clone!(
             #[strong] ui,
@@ -622,10 +661,27 @@ impl ChatView {
                 }
             }
         ));
-        self.record.connect_toggled(glib::clone!(
+        self.record.connect_clicked(glib::clone!(
             #[strong] ui,
-            move |b| ui.chat.toggle_recording(&ui, b.is_active())
+            move |_| ui.chat.start_recording(&ui)
         ));
+        self.discard.connect_clicked(glib::clone!(
+            #[strong] ui,
+            move |_| ui.chat.discard_recording(&ui)
+        ));
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(glib::clone!(
+            #[strong] ui,
+            move |_, key, _, _| {
+                if key != gtk::gdk::Key::Escape || ui.chat.recorder.borrow().is_none() {
+                    return glib::Propagation::Proceed;
+                }
+                ui.chat.discard_recording(&ui);
+                glib::Propagation::Stop
+            }
+        ));
+        self.composer.add_controller(keys);
         self.call_button.connect_clicked(glib::clone!(
             #[strong] ui,
             move |_| {
@@ -666,7 +722,6 @@ impl ChatView {
                 if !b.reveals_child() {
                     let marked = ui.chat.marked();
                     ui.chat.reply_to.replace(None);
-                    ui.chat.end_edit();
                     ui.chat.refresh_marked(&ui, marked.as_ref(), None);
                 }
             }
@@ -740,7 +795,7 @@ impl ChatView {
                 // Its row shows the draft now that the chat is closed.
                 ui.sidebar.refresh_row(ui, prev);
             }
-            // Before the draft is loaded: the end of an edit clears the text.
+            self.leave_chat(ui);
             self.banner.set_reveal_child(false);
             self.load_draft(ui, jid);
             self.tray.show(Some(jid));
@@ -752,7 +807,7 @@ impl ChatView {
         self.banner.set_reveal_child(false);
         ui.themes.show_chat(ui, Some(jid));
         self.stack.set_visible_child_name("chat");
-        let callable = ui.backend.calls().is_some() && matches!(ui.backend.store().kind_of(jid), ChatKind::Direct | ChatKind::Group) && !util::is_me(ui, jid);
+        let callable = dialogs::can_call(ui, jid);
         self.call_button.set_visible(callable);
         self.video_button.set_visible(callable);
         self.info_button.set_visible(crate::chat_info::has(ui, jid));
@@ -765,7 +820,7 @@ impl ChatView {
             Some((id, ts)) => self.show_message(ui, id, ts, previous.as_deref() == Some(jid)),
             None => self.reload_messages(ui),
         }
-        ui.split.set_show_content(true);
+        ui.panes.set_show_content(true);
         glib::spawn_future_local(glib::clone!(
             #[strong(rename_to = backend)] ui.backend,
             #[to_owned] jid,
@@ -892,7 +947,6 @@ impl ChatView {
         }
         self.stop_typing(ui);
         self.tray.take();
-        self.edit_target.replace(None);
         self.composer_quiet.set(true);
         self.entry.set_text("");
         self.composer_quiet.set(false);
@@ -904,8 +958,8 @@ impl ChatView {
         let Some(chat) = self.current.take() else { return };
         ui.sidebar.leave_search(ui);
         self.save_draft(ui, &chat);
+        self.leave_chat(ui);
         self.reply_to.replace(None);
-        self.edit_target.replace(None);
         self.banner.set_reveal_child(false);
         self.entry.set_text("");
         self.tray.show(None);
@@ -923,7 +977,7 @@ impl ChatView {
             b.set_sensitive(false);
         }
         self.menu_button.set_menu_model(None::<&gio::MenuModel>);
-        ui.split.set_show_content(false);
+        ui.panes.set_show_content(false);
     }
 
     pub fn refresh_header(&self, ui: &Rc<Ui>) {
@@ -951,7 +1005,6 @@ impl ChatView {
         self.info_line.replace(subtitle);
         self.title_ui.replace(Some(Rc::downgrade(ui)));
         self.update_subtitle();
-        self.page.set_title(&name);
         self.renew_menu(ui, &chat);
     }
 
@@ -1839,7 +1892,7 @@ impl ChatView {
     }
 
     pub fn start_reply(&self, ui: &Rc<Ui>, key: &MsgKey, preview: &str) {
-        let previous = self.end_edit().or_else(|| self.reply_to.borrow().clone());
+        let previous = self.reply_to.borrow().clone();
         self.reply_to.replace(Some(key.clone()));
         self.banner_title.set_label(&sender_label(ui, key));
         self.banner_text.set_label(&util::one_line(preview));
@@ -1849,32 +1902,51 @@ impl ChatView {
         self.entry.grab_focus();
     }
 
-    pub fn start_edit(&self, ui: &Rc<Ui>, key: &MsgKey, text: &str) {
-        let previous = self.reply_to.replace(None).or_else(|| self.edit_target.borrow().clone());
-        self.edit_target.replace(Some(key.clone()));
-        self.banner_title.set_label(&fl!("editing-message"));
-        self.banner_text.set_label(&util::one_line(text));
-        self.banner_text.set_tooltip_text(Some(text.trim()));
-        self.banner.set_reveal_child(true);
-        self.refresh_marked(ui, previous.as_ref(), Some(key));
-        self.composer_quiet.set(true);
-        self.entry.set_text(text);
-        self.composer_quiet.set(false);
-        self.entry.grab_focus();
-    }
-
-    /// Edits no message any more: its text does not stay behind as a new one.
-    fn end_edit(&self) -> Option<MsgKey> {
-        let edited = self.edit_target.replace(None);
-        if edited.is_some() {
-            self.entry.set_text("");
+    /// A message's text in a bubble beside it, to be changed.
+    pub fn start_edit(&self, ui: &Rc<Ui>, m: &ChatMessage) {
+        if self.editing.borrow().upgrade().is_some_and(|e| e.is_open()) {
+            return;
         }
-        edited
+        let id = m.key.id.clone();
+        let find = glib::clone!(
+            #[weak(rename_to = view)] self.view,
+            #[upgrade_or] None,
+            move |layer: &gtk::Widget| {
+                let bubble = bubble_of(&row_of(&view, &id)?)?;
+                let seen = view.ancestor(gtk::ScrolledWindow::static_type())?.compute_bounds(layer)?;
+                // Only what is in view of a long one.
+                bubble.compute_bounds(layer)?.intersection(&seen)
+            }
+        );
+        let save = glib::clone!(
+            #[weak] ui,
+            #[strong(rename_to = key)] m.key,
+            move |text: String| {
+                ui.spawn(glib::clone!(
+                    #[strong(rename_to = backend)] ui.backend,
+                    #[strong] key,
+                    async move { backend.edit(&key, &text).await }
+                ), |_, _| {});
+            }
+        );
+        let bubble = EditBubble::open(ui, m.content.text().unwrap_or_default(), find, save);
+        self.editing.replace(bubble.downgrade());
     }
 
-    /// The message being replied to or edited (its bubble is framed).
+    /// What belongs to the chat that is being left ends: an edit, a recording.
+    fn leave_chat(&self, ui: &Rc<Ui>) {
+        if let Some(edit) = self.editing.borrow().upgrade() {
+            edit.close(ui);
+        }
+        if self.recorder.borrow().is_some() {
+            self.discard_recording(ui);
+            ui.toast(fl!("recording-discarded"));
+        }
+    }
+
+    /// The message being replied to (its bubble is framed).
     fn marked(&self) -> Option<MsgKey> {
-        self.reply_to.borrow().clone().or_else(|| self.edit_target.borrow().clone())
+        self.reply_to.borrow().clone()
     }
 
     /// Rebuilds the rows that gain or lose the frame.
@@ -1893,10 +1965,6 @@ impl ChatView {
 
     /// Keeps what was typed in `chat` (when leaving it, or once sent: then none).
     fn save_draft(&self, ui: &Rc<Ui>, chat: &str) {
-        // An edit in progress is not a draft.
-        if self.edit_target.borrow().is_some() {
-            return;
-        }
         let text = self.entry.text();
         if ui.sidebar.set_draft(ui, chat, &text) {
             let store = ui.backend.shared_store();
@@ -1919,43 +1987,35 @@ impl ChatView {
     /// When the app closes: the open chat's draft, written before the app exits.
     pub fn save_draft_on_quit(&self, ui: &Rc<Ui>) {
         let Some(chat) = self.current() else { return };
-        if self.edit_target.borrow().is_some() {
-            return;
-        }
         let _ = ui.backend.store().set_draft(&chat, &self.entry.text());
     }
 
     fn send_current(&self, ui: &Rc<Ui>) {
         let Some(chat) = self.current() else { return };
+        if self.recorder.borrow().is_some() {
+            return self.send_recording(ui);
+        }
         let text = self.entry.text();
-        // An edit is of the text alone: files wait for the next message.
-        if self.edit_target.borrow().is_none() {
-            let files = self.tray.take();
-            if !files.is_empty() {
-                self.stop_typing(ui);
-                return self.send_files(ui, files, false);
-            }
+        let files = self.tray.take();
+        if !files.is_empty() {
+            self.stop_typing(ui);
+            return self.send_files(ui, files, false);
         }
         if text.trim().is_empty() {
             return;
         }
         self.entry.set_text("");
         self.stop_typing(ui);
-        // Before the banner closes: that ends the reply or edit.
+        // Before the banner closes: that ends the reply.
         let reply = self.reply_to.borrow().clone();
-        let edit = self.edit_target.borrow().clone();
         self.banner.set_reveal_child(false);
         self.save_draft(ui, &chat);
         let backend = ui.backend.clone();
-        if let Some(key) = edit {
-            ui.spawn(async move { backend.edit(&key, &text).await }, |_, _| {});
-        } else {
-            self.go_to_newest(ui);
-            ui.spawn(
-                async move { backend.send_text(&chat, &text, reply.as_ref().map(|k| k.id.as_str())).await },
-                |_, _| {},
-            );
-        }
+        self.go_to_newest(ui);
+        ui.spawn(
+            async move { backend.send_text(&chat, &text, reply.as_ref().map(|k| k.id.as_str())).await },
+            |_, _| {},
+        );
     }
 
     /// Sends a sticker from the panel (as a reply, if one is being written).
@@ -2003,26 +2063,21 @@ impl ChatView {
         self.entry.grab_focus();
     }
 
-    /// Sends files to the open chat, one after the other so that they stay in this
-    /// order. What is in the text box goes with the first that can have a text.
+    /// Sends files to the open chat, all at the same time: the backend shows them in
+    /// this order, and uploads as many at once as is good. What is in the text box goes
+    /// with the first that can have a text.
     pub fn send_files(&self, ui: &Rc<Ui>, files: Vec<(std::path::PathBuf, AttachKind)>, view_once: bool) {
         let Some(chat) = self.current() else { return };
         let mut reply = self.reply_to.borrow().as_ref().map(|k| k.id.clone());
         let text = self.entry.text();
         let with_text = |kind: &AttachKind| matches!(kind, AttachKind::Media | AttachKind::Document);
-        let editing = self.edit_target.borrow().is_some();
-        let written = !text.trim().is_empty() && !editing;
+        let written = !text.trim().is_empty();
         let first = files.iter().position(|(_, kind)| with_text(kind)).filter(|_| written);
         if written {
             self.entry.set_text("");
         }
-        if !editing {
-            self.banner.set_reveal_child(false);
-            self.save_draft(ui, &chat);
-        } else {
-            reply = None;
-        }
-        ui.toast(fl!("sending"));
+        self.banner.set_reveal_child(false);
+        self.save_draft(ui, &chat);
         self.go_to_newest(ui);
         glib::spawn_future_local(glib::clone!(
             #[strong] ui,
@@ -2033,66 +2088,122 @@ impl ChatView {
                 {
                     ui.error(&e);
                 }
-                for (i, (path, kind)) in files.into_iter().enumerate() {
+                let all = files.into_iter().enumerate().map(|(i, (path, kind))| {
                     let caption = (first == Some(i)).then(|| text.clone());
-                    let attachment = serpents_core::media::Attachment { path, kind, caption, view_once, seconds: 0 };
-                    if let Err(e) = ui.backend.send_attachment(&chat, attachment, reply.take().as_deref()).await {
-                        ui.error(&e);
+                    let attachment = serpents_core::media::Attachment { path: path.clone(), kind, caption, view_once, seconds: 0 };
+                    let (ui, chat, reply) = (&ui, &chat, reply.take());
+                    async move {
+                        match ui.backend.send_attachment(chat, attachment, reply.as_deref()).await {
+                            Ok(_) => crate::drop::discard(&path),
+                            Err(e) => ui.error(&e),
+                        }
                     }
-                }
+                });
+                // Begun in this order.
+                futures::future::join_all(all).await;
             }
         ));
     }
 
-    fn toggle_recording(&self, ui: &Rc<Ui>, start: bool) {
-        let Some(chat) = self.current() else {
-            self.record.set_active(false);
-            return;
-        };
-        if start {
-            match Recorder::start(&ui.backend.config().media_dir()) {
-                Ok(r) => {
-                    self.recorder.replace(Some(r));
-                    self.record.add_css_class("destructive-action");
-                    glib::spawn_future_local(glib::clone!(
+    fn start_recording(&self, ui: &Rc<Ui>) {
+        let Some(chat) = self.current().filter(|_| self.recorder.borrow().is_none()) else { return };
+        match Recorder::start(&ui.backend.config().media_dir()) {
+            Ok(r) => {
+                self.recorder.replace(Some((r, chat.clone())));
+                self.show_recording(true);
+                let ui = Rc::downgrade(ui);
+                self.meter.follow(move |hear| {
+                    if let Some(ui) = ui.upgrade()
+                        && let Some((r, _)) = &*ui.chat.recorder.borrow()
+                    {
+                        hear(r);
+                    }
+                });
+            }
+            Err(e) => return ui.fail(fl!("cannot-record"), e),
+        }
+        self.tell_recording(ui, &chat, ChatActivity::Recording);
+    }
+
+    fn tell_recording(&self, ui: &Rc<Ui>, chat: &str, activity: ChatActivity) {
+        glib::spawn_future_local(glib::clone!(
+            #[strong(rename_to = backend)] ui.backend,
+            #[to_owned] chat,
+            async move {
+                let _ = backend.send_activity(&chat, activity).await;
+            }
+        ));
+    }
+
+    /// Takes what is recorded; the text box is there again.
+    fn end_recording(&self, ui: &Rc<Ui>) -> Option<(Recorder, String)> {
+        let (recorder, chat) = self.recorder.take()?;
+        self.show_recording(false);
+        self.tell_recording(ui, &chat, ChatActivity::Paused);
+        Some((recorder, chat))
+    }
+
+    fn discard_recording(&self, ui: &Rc<Ui>) {
+        if let Some((recorder, _)) = self.end_recording(ui) {
+            recorder.discard();
+        }
+    }
+
+    fn send_recording(&self, ui: &Rc<Ui>) {
+        let Some((recorder, chat)) = self.end_recording(ui) else { return };
+        match recorder.stop() {
+            Ok((path, seconds)) => {
+                self.go_to_newest(ui);
+                ui.spawn(
+                    glib::clone!(
                         #[strong(rename_to = backend)] ui.backend,
                         async move {
-                            let _ = backend.send_activity(&chat, ChatActivity::Recording).await;
+                            let note = serpents_core::media::Attachment { path, kind: AttachKind::VoiceNote, caption: None, view_once: false, seconds };
+                            backend.send_attachment(&chat, note, None).await
                         }
-                    ));
-                }
-                Err(e) => {
-                    ui.fail(fl!("cannot-record"), e);
-                    self.record.set_active(false);
-                }
+                    ),
+                    |_, _| {},
+                );
             }
-        } else if let Some(r) = self.recorder.take() {
-            self.record.remove_css_class("destructive-action");
-            glib::spawn_future_local(glib::clone!(
-                #[strong(rename_to = backend)] ui.backend,
-                #[strong] chat,
-                async move {
-                    let _ = backend.send_activity(&chat, ChatActivity::Paused).await;
-                }
-            ));
-            match r.stop() {
-                Ok((path, seconds)) => {
-                    self.go_to_newest(ui);
-                    ui.spawn(
-                        glib::clone!(
-                            #[strong(rename_to = backend)] ui.backend,
-                            async move {
-                                let note = serpents_core::media::Attachment { path, kind: AttachKind::VoiceNote, caption: None, view_once: false, seconds };
-                                backend.send_attachment(&chat, note, None).await
-                            }
-                        ),
-                        |_, _| {},
-                    );
-                }
-                Err(crate::recorder::Error::TooShort) => ui.toast(fl!("recording-too-short")),
-                Err(crate::recorder::Error::Failed(e)) => ui.fail(fl!("recording-failed"), e),
-            }
+            Err(crate::recorder::Error::TooShort) => ui.toast(fl!("recording-too-short")),
+            Err(crate::recorder::Error::Failed(e)) => ui.fail(fl!("recording-failed"), e),
         }
+    }
+
+    /// The microphone slides to where the text box begins, which turns into the picture of
+    /// the sound; and back.
+    fn show_recording(&self, on: bool) {
+        let (place, composer) = (&self.record_place, &self.composer);
+        let left = |w: &gtk::Widget| w.compute_bounds(composer).map_or(0.0, |b| b.x());
+        let before = left(place.upcast_ref());
+        let after = if on {
+            // At the beginning, where the buttons are now.
+            left(self.tools.upcast_ref())
+        } else {
+            // Beside the button to send, where the one to discard is now.
+            left(self.discard.upcast_ref())
+        };
+        if on {
+            self.meter.root.set_height_request(self.record_place.height());
+        }
+        self.tools.set_visible(!on);
+        self.entry.root.set_visible(!on);
+        self.meter.root.set_visible(on);
+        self.discard.set_visible(on);
+        composer.reorder_child_after(place, if on { None } else { Some(&self.meter.root) });
+        // It only shows that it records.
+        self.record.set_can_target(!on);
+        self.record.set_focusable(!on);
+        if on {
+            self.record.add_css_class("recording");
+            self.send.grab_focus();
+        } else {
+            self.record.remove_css_class("recording");
+            self.entry.grab_focus();
+        }
+        let comes: gtk::Widget = if on { self.meter.root.clone().upcast() } else { self.entry.root.clone().upcast() };
+        comes.set_opacity(0.0);
+        place.from(before - after, move |t| comes.set_opacity(t));
     }
 
     // ------------------------------------------------------------ channels
@@ -2126,7 +2237,7 @@ impl ChatView {
         group.add_action(&unfollow);
         self.menu_button.set_menu_model(Some(&menu));
         self.menu_button.insert_action_group("chan", Some(&group));
-        ui.split.set_show_content(true);
+        ui.panes.set_show_content(true);
 
         let list = self.channel_list.clone();
         while let Some(c) = list.first_child() {
@@ -2342,6 +2453,21 @@ fn row_of(view: &gtk::ListView, id: &str) -> Option<gtk::Widget> {
     None
 }
 
+/// The bubble in a message's row.
+fn bubble_of(row: &gtk::Widget) -> Option<gtk::Widget> {
+    if row.has_css_class("bubble") {
+        return Some(row.clone());
+    }
+    let mut child = row.first_child();
+    while let Some(c) = child {
+        if let Some(bubble) = bubble_of(&c) {
+            return Some(bubble);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
 /// As close to the end as counts as being there, in pixels.
 const AT_BOTTOM: f64 = 40.0;
 
@@ -2520,7 +2646,7 @@ fn message_actions(ui: &Rc<Ui>, m: &ChatMessage, reacts: bool, menu: gio::Menu) 
         }
     ));
     bar.append(&reply);
-    if can_edit(m) {
+    if ui.backend.can_edit(m) {
         let edit = gtk::Button::from_icon_name("document-edit-symbolic");
         edit.set_tooltip_text(Some(&fl!("edit")));
         util::tint(&edit, "orange");
@@ -2528,9 +2654,18 @@ fn message_actions(ui: &Rc<Ui>, m: &ChatMessage, reacts: bool, menu: gio::Menu) 
             #[weak] ui,
             #[strong] m,
             move |_| {
-                ui.chat.start_edit(&ui, &m.key, m.content.text().unwrap_or_default());
+                ui.chat.start_edit(&ui, &m);
             }
         ));
+        // It may get too old while its row is there.
+        let pointer = gtk::EventControllerMotion::new();
+        pointer.connect_enter(glib::clone!(
+            #[weak] ui,
+            #[weak] edit,
+            #[strong] m,
+            move |_, _, _| edit.set_visible(ui.backend.can_edit(&m))
+        ));
+        bar.add_controller(pointer);
         bar.append(&edit);
     }
     let more = gtk::MenuButton::builder().icon_name("view-more-horizontal-symbolic").tooltip_text(fl!("menu")).build();
@@ -2550,10 +2685,6 @@ fn message_actions(ui: &Rc<Ui>, m: &ChatMessage, reacts: bool, menu: gio::Menu) 
         button = b.next_sibling();
     }
     bar
-}
-
-fn can_edit(m: &ChatMessage) -> bool {
-    m.key.from_me && matches!(m.content, Content::Text { .. })
 }
 
 fn react_button(ui: &Rc<Ui>, m: &ChatMessage, bar: &gtk::Box) -> gtk::MenuButton {
@@ -2718,7 +2849,7 @@ fn on_reveal(label: &gtk::Label, show: impl Fn(&gtk::Label) + 'static) {
     let show = Rc::new(show);
     label.connect_activate_link(move |label, uri| {
         if uri != util::SPOILER {
-            return glib::Propagation::Proceed;
+            return if crate::stickers::open_link(uri) { glib::Propagation::Stop } else { glib::Propagation::Proceed };
         }
         // Later: the label is still busy with the link that goes away.
         glib::idle_add_local_once(glib::clone!(
@@ -2730,105 +2861,19 @@ fn on_reveal(label: &gtk::Label, show: impl Fn(&gtk::Label) + 'static) {
     });
 }
 
-/// A message's text, with clickable links.
+/// A message's text, with clickable links and without blank space at its end.
 fn message_text(t: &str, styles: &[StyledRange]) -> gtk::Label {
+    let text = t.trim_end().to_string();
+    let styles: Vec<StyledRange> = styles.iter().map(|s| StyledRange { end: s.end.min(text.len()), ..*s }).collect();
     let l = gtk::Label::new(None);
-    l.set_markup(&util::message_markup(t, styles, false).0);
-    let (text, styles) = (t.to_string(), styles.to_vec());
-    on_reveal(&l, move |l| l.set_markup(&util::message_markup(&text, &styles, true).0));
+    l.set_markup(&util::message_markup(&text, &styles, false));
+    on_reveal(&l, move |l| l.set_markup(&util::message_markup(&text, &styles, true)));
     l.set_wrap(true);
     l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     l.set_xalign(0.0);
     l.set_selectable(true);
     l.set_max_width_chars(60);
     l
-}
-
-/// The message's last text with its time (`footer`) in the bottom-right
-/// corner, as WhatsApp lays it out: an invisible gap as wide as the time ends
-/// the text. If the gap fits on the last line, the time sits beside it there;
-/// if not, the gap wraps to a line of its own and the time stands below.
-fn text_with_time(t: &str, styles: &[StyledRange], footer: &gtk::Box) -> gtk::Widget {
-    let label = message_text(t, styles);
-    // A space (where the gap may wrap) and an object character drawn as an
-    // empty box of the time's width.
-    let with_gap = |t: &str, styles: &[StyledRange], revealed| {
-        let (markup, shown) = util::message_markup(t, styles, revealed);
-        (format!("{markup} \u{FFFC}"), (shown + 1) as u32)
-    };
-    let (markup, gap_at) = with_gap(t, styles, false);
-    label.set_markup(&markup);
-    // Until the time is laid out: its text measured in the label's font.
-    let mut estimate = 8;
-    let mut child = footer.first_child();
-    while let Some(w) = child {
-        if let Some(l) = w.downcast_ref::<gtk::Label>() {
-            estimate += label.create_pango_layout(Some(&l.text())).pixel_size().0 + 4;
-        }
-        child = w.next_sibling();
-    }
-    set_time_gap(&label, gap_at, estimate);
-    // Then its exact width.
-    let (weak_label, last) = (label.downgrade(), Rc::new(Cell::new((gap_at, estimate))));
-    footer.add_tick_callback(glib::clone!(
-        #[strong] last,
-        move |footer, _| {
-            let width = footer.width();
-            if width <= 0 {
-                return glib::ControlFlow::Continue;
-            }
-            let (at, before) = last.replace((last.get().0, width + 6));
-            if let Some(label) = weak_label.upgrade()
-                && before != width + 6
-            {
-                set_time_gap(&label, at, width + 6);
-            }
-            glib::ControlFlow::Break
-        }
-    ));
-    let (text, styles) = (t.to_string(), styles.to_vec());
-    on_reveal(&label, move |label| {
-        let (markup, at) = with_gap(&text, &styles, true);
-        label.set_markup(&markup);
-        last.set((at, last.get().1));
-        set_time_gap(label, at, last.get().1);
-    });
-
-    let overlay = gtk::Overlay::new();
-    overlay.set_child(Some(&label));
-    footer.set_halign(gtk::Align::End);
-    footer.set_valign(gtk::Align::End);
-    footer.set_can_target(false);
-    overlay.add_overlay(footer);
-    overlay.upcast()
-}
-
-/// Makes the object character at byte `at` of `label` an empty box `width` px
-/// wide and one line high. (Without the height, a gap wrapped onto a line of
-/// its own would cost no height, and GTK, looking for the narrowest label that
-/// fits the row's height, would always wrap it there.)
-fn set_time_gap(label: &gtk::Label, at: u32, width: i32) {
-    // Exactly a text line's extent in this label's font: the font metrics'
-    // ascent + descent can round to a pixel more, and a wider label (the gap
-    // alone on its last line) would then be taller than a narrower one.
-    let layout = label.create_pango_layout(Some("Xg"));
-    let (y, height) = match layout.line(0) {
-        Some(line) => {
-            let (_, logical) = line.extents();
-            (logical.y(), logical.height())
-        }
-        None => {
-            let m = label.pango_context().metrics(None, None);
-            (-m.ascent(), m.ascent() + m.descent())
-        }
-    };
-    let rect = gtk::pango::Rectangle::new(0, y, width * gtk::pango::SCALE, height);
-    let mut gap = gtk::pango::AttrShape::new(&rect, &rect);
-    gap.set_start_index(at);
-    gap.set_end_index(at + '\u{FFFC}'.len_utf8() as u32);
-    let attrs = gtk::pango::AttrList::new();
-    attrs.insert(gap);
-    label.set_attributes(Some(&attrs));
 }
 
 /// A call in the chat, as WhatsApp shows it: its kind, what became of it
@@ -2860,6 +2905,9 @@ fn call_line(ui: &Rc<Ui>, m: &ChatMessage, video: bool, result: serpents_core::C
     sub.set_xalign(0.0);
     sub.add_css_class("caption");
     sub.add_css_class("dim-label");
+    if result == serpents_core::CallResult::Connected && duration == 0 {
+        count_call(&sub, &m.key.id);
+    }
     text.append(&heading);
     text.append(&sub);
     line.append(&text);
@@ -2879,6 +2927,31 @@ fn call_line(ui: &Rc<Ui>, m: &ChatMessage, video: bool, result: serpents_core::C
         }
     ));
     button.upcast()
+}
+
+/// Shows in `label` for how long the call of the message `id` has gone on by now, if it
+/// still does. Once it is over, the message changes and is shown anew.
+fn count_call(label: &gtk::Label, id: &str) {
+    let Some(call) = id.strip_prefix(&serpents_core::store::call_line_id("")).map(str::to_string) else { return };
+    label.add_css_class("numeric");
+    let show = move |label: &gtk::Label| {
+        let talked = dialogs::talked(&call);
+        if let Some(t) = talked {
+            label.set_label(&crate::player::clock(t));
+        }
+        talked.is_some()
+    };
+    show(label);
+    // It may hear of the call before the call's window does.
+    let patience = Cell::new(3);
+    let label = label.downgrade();
+    glib::timeout_add_seconds_local(1, move || {
+        let Some(label) = label.upgrade() else { return glib::ControlFlow::Break };
+        if !show(&label) {
+            patience.set(patience.get() - 1);
+        }
+        if patience.get() > 0 { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+    });
 }
 
 /// A system message ("Anna added Ben"): centred, without a bubble.
@@ -2914,7 +2987,7 @@ fn content_widget(ui: &Rc<Ui>, m: &ChatMessage, footer: &gtk::Box) -> (gtk::Widg
     let placed = Cell::new(false);
     let last_text = |t: &str| {
         placed.set(true);
-        text_with_time(t, &m.styles, footer)
+        crate::timed_text::TimedText::new(&message_text(t, &m.styles), footer).upcast::<gtk::Widget>()
     };
     let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
     match &m.content {
@@ -3301,8 +3374,10 @@ fn attach_message_menu(ui: &Rc<Ui>, row: &gtk::Widget, anchor: &gtk::Box, m: &Ch
     if m.content.is_media() && !view_once {
         menu.append(Some(&fl!("save-attachment")), Some("msg.save"));
     }
-    if can_edit(m) {
-        menu.append(Some(&fl!("edit")), Some("msg.edit"));
+    if ui.backend.can_edit(m) {
+        let edit = gio::MenuItem::new(Some(&fl!("edit")), Some("msg.edit"));
+        edit.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+        menu.append_item(&edit);
     }
     if m.key.from_me && matches!(m.content, Content::Event { cancelled: false, .. }) {
         menu.append(Some(&fl!("cancel-event")), Some("msg.cancel-event"));
@@ -3391,7 +3466,7 @@ fn attach_message_menu(ui: &Rc<Ui>, row: &gtk::Widget, anchor: &gtk::Box, m: &Ch
             util::save_as(ui, &path, name.as_deref());
         });
     }));
-    add("edit", Box::new(|ui, m| ui.chat.start_edit(ui, &m.key, m.content.text().unwrap_or_default())));
+    add("edit", Box::new(|ui, m| ui.chat.start_edit(ui, m)));
     add("cancel-event", Box::new(|ui, m| {
         ui.spawn(glib::clone!(
             #[strong(rename_to = backend)] ui.backend,
@@ -3414,6 +3489,16 @@ fn attach_message_menu(ui: &Rc<Ui>, row: &gtk::Widget, anchor: &gtk::Box, m: &Ch
             async move { backend.revoke(&key).await }
         ), |_, _| {});
     }));
+    // A message gets too old to be edited while its row is there.
+    if let Some(edit) = group.lookup_action("edit").and_downcast::<gio::SimpleAction>() {
+        let pointer = gtk::EventControllerMotion::new();
+        pointer.connect_enter(glib::clone!(
+            #[weak] ui,
+            #[strong] m,
+            move |_, _, _| edit.set_enabled(ui.backend.can_edit(&m))
+        ));
+        row.add_controller(pointer);
+    }
     row.insert_action_group("msg", Some(&group));
 
     crate::util::context_menu(anchor, menu.upcast_ref(), true);

@@ -26,6 +26,17 @@ pub enum PeerVideo {
     Paused,
 }
 
+/// How far a call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallPhase {
+    /// At the other end.
+    Ringing,
+    /// Both can hear each other.
+    Connected,
+    /// The connection was lost, and is being made again.
+    Reconnecting,
+}
+
 /// Everything the UI needs to react to. Delivered on the channel that comes from
 /// the app's library when it starts.
 #[derive(Debug, Clone)]
@@ -61,6 +72,9 @@ pub enum Event {
     CallWaitingRoom { call_id: String, users: Vec<(String, String)> },
     /// The peer asks to turn the call into a video call.
     CallVideoRequest { call_id: String },
+    /// With [`CallPhase::Connected`] the call's line in its chat is to change, too
+    /// ([`crate::CallResult::Connected`], without a duration): it then shows the time.
+    CallPhase { call_id: String, phase: CallPhase },
     /// Media connected, hand raised, reaction, screen share, roster change…
     CallUpdate { call_id: String, text: String },
     /// The encoder should send a keyframe soon.

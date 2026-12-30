@@ -1,0 +1,107 @@
+/* A colourful theme: icons (widgets with a class `tint-…`, see util.rs), the pages at the
+   bottom of the window and of the settings, people's names, and the marks of a chat. The
+   colours are in themes.rs, too, which picks some of them. */
+
+:root {
+  --tint-blue: #1a6fe0;
+  --tint-green: #128a3e;
+  --tint-yellow: #c47a00;
+  --tint-orange: #d2560a;
+  --tint-red: #dc1f3a;
+  --tint-pink: #d41c8b;
+  --tint-teal: #0a8596;
+  /* People's names, in a shade that is still easy to read on their messages. */
+  --name-lightness: min(l, 0.47);
+}
+
+image.tint-blue,
+button.tint-blue image,
+menubutton.tint-blue > button image { /* not its menu */
+  color: var(--tint-blue);
+}
+image.tint-green,
+button.tint-green image,
+menubutton.tint-green > button image { /* not its menu */
+  color: var(--tint-green);
+}
+image.tint-yellow,
+button.tint-yellow image,
+menubutton.tint-yellow > button image { /* not its menu */
+  color: var(--tint-yellow);
+}
+image.tint-orange,
+button.tint-orange image,
+menubutton.tint-orange > button image { /* not its menu */
+  color: var(--tint-orange);
+}
+image.tint-red,
+button.tint-red image,
+menubutton.tint-red > button image { /* not its menu */
+  color: var(--tint-red);
+}
+image.tint-pink,
+button.tint-pink image,
+menubutton.tint-pink > button image { /* not its menu */
+  color: var(--tint-pink);
+}
+image.tint-teal,
+button.tint-teal image,
+menubutton.tint-teal > button image { /* not its menu */
+  color: var(--tint-teal);
+}
+/* On something coloured, icons have the colour of text, not their own. */
+button.recording image {
+  color: var(--destructive-fg-color);
+}
+
+viewswitcher > button:nth-child(1) image {
+  color: var(--tint-blue);
+}
+viewswitcher > button:nth-child(2) image {
+  color: var(--tint-green);
+}
+viewswitcher > button:nth-child(3) image {
+  color: var(--tint-orange);
+}
+viewswitcher > button:nth-child(4) image {
+  color: var(--tint-pink);
+}
+viewswitcher > button:nth-child(5) image {
+  color: var(--tint-teal);
+}
+viewswitcher > button:nth-child(6) image {
+  color: var(--tint-red);
+}
+
+label.sender-0 {
+  color: oklch(from var(--tint-blue) var(--name-lightness) c h);
+}
+label.sender-1 {
+  color: oklch(from var(--tint-green) var(--name-lightness) c h);
+}
+label.sender-2 {
+  color: oklch(from var(--tint-yellow) var(--name-lightness) c h);
+}
+label.sender-3 {
+  color: oklch(from var(--tint-orange) var(--name-lightness) c h);
+}
+label.sender-4 {
+  color: oklch(from var(--tint-red) var(--name-lightness) c h);
+}
+label.sender-5 {
+  color: oklch(from var(--tint-pink) var(--name-lightness) c h);
+}
+label.sender-6 {
+  color: oklch(from var(--tint-teal) var(--name-lightness) c h);
+}
+
+/* Beside the unread number: chosen by themes.rs, so that they differ from it. */
+image.mark-pinned {
+  color: var(--mark-pinned);
+}
+image.mark-muted {
+  color: var(--mark-muted);
+}
+image.mark-timer {
+  color: var(--mark-timer);
+}

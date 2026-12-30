@@ -1,0 +1,6 @@
+/* After surfaces.css, in the dark style. */
+
+:root {
+  --overview-bg-color: color-mix(in srgb, var(--theme-secondary) 10%, #28282c);
+  --active-toggle-bg-color: color-mix(in srgb, var(--theme-secondary) 12%, rgb(255 255 255 / 20%));
+}

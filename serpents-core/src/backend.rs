@@ -45,10 +45,17 @@ pub trait Backend: Send + Sync {
     async fn logout(&self) -> Result<()>;
     /// Sends text, optionally as a reply to `quoted_id`.
     async fn send_text(&self, chat: &str, text: &str, quoted_id: Option<&str>) -> Result<String>;
-    /// Uploads and sends an attachment.
+    /// Uploads and sends an attachment. It is in the chat at once, as pending. Several
+    /// may be sent at the same time: they are shown in the order of the calls, and only
+    /// some of them uploaded at once.
     async fn send_attachment(&self, chat: &str, attachment: Attachment, quoted_id: Option<&str>) -> Result<String>;
     async fn react(&self, key: &MsgKey, emoji: &str) -> Result<()>;
     async fn edit(&self, key: &MsgKey, new_text: &str) -> Result<()>;
+    /// Whether the service still takes an edit of this message: most do for some time
+    /// only.
+    fn can_edit(&self, message: &ChatMessage) -> bool {
+        message.key.from_me && !message.revoked && matches!(message.content, Content::Text { .. })
+    }
     /// Deletes for everyone (own messages; group admins also for others').
     async fn revoke(&self, key: &MsgKey) -> Result<()>;
     async fn delete_for_me(&self, key: &MsgKey) -> Result<()>;
@@ -264,6 +271,14 @@ pub trait Folders: Send + Sync {
     async fn set_in_list(&self, id: &str, chat: &str, member: bool) -> Result<()>;
 }
 
+/// A sticker pack to look at, installed or not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StickerPackView {
+    pub info: StickerPackInfo,
+    /// Its stickers' pictures, for [`Stickers::sticker_image`].
+    pub stickers: Vec<String>,
+}
+
 /// Stickers and packs of them.
 #[async_trait]
 pub trait Stickers: Send + Sync {
@@ -290,11 +305,83 @@ pub trait Stickers: Send + Sync {
     fn uninstall_sticker_pack(&self, id: &str) -> Result<()>;
     /// An image of the sticker store (a pack icon), by its id.
     async fn sticker_image(&self, id: &str) -> Result<Vec<u8>>;
+
+    /// Whether packs go around among people: whoever got a sticker, or a link, can look at
+    /// its pack and add it. The rest is for that.
+    fn shares_packs(&self) -> bool {
+        false
+    }
+    /// The pack of a sticker message.
+    fn pack_of_message(&self, _key: &MsgKey) -> Option<String> {
+        None
+    }
+    /// The pack a link is about.
+    fn pack_in_link(&self, _link: &str) -> Option<String> {
+        None
+    }
+    async fn look_at_pack(&self, _id: &str) -> Result<StickerPackView> {
+        None.supported()
+    }
+}
+
+/// Whom a status can go to at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusAudience {
+    pub id: String,
+    /// Empty for [`AudienceKind::Mine`]: the UI has a name for it.
+    pub name: String,
+    pub kind: AudienceKind,
+    /// How many people that are.
+    pub people: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudienceKind {
+    /// The list for everybody one knows.
+    Mine,
+    List,
+    Group,
+}
+
+/// How a text status looks. Colours are 0xAARRGGBB.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusLook {
+    pub text: u32,
+    /// The background, from the first to the last colour, each with its place from 0 to 1;
+    /// one alone is all of it.
+    pub colors: Vec<(f32, u32)>,
+    /// Where to, in degrees: 0 up, 90 to the right.
+    pub angle: u32,
+    pub bold: bool,
 }
 
 /// Statuses that go after a day.
 #[async_trait]
 pub trait Stories: Send + Sync {
+    /// Whom one can go to, if the account has lists for that; `None`: to people picked
+    /// each time. What is chosen (the ids, or people) is the `audience` of a new one.
+    async fn audiences(&self) -> Result<Option<Vec<StatusAudience>>> {
+        Ok(None)
+    }
+    /// Whether it is known who has seen ours, by the receipts for them.
+    fn knows_viewers(&self) -> bool {
+        false
+    }
+    /// The user has seen one.
+    async fn status_viewed(&self, _key: &MsgKey) -> Result<()> {
+        Ok(())
+    }
+    /// How a text looks, if its author chose that.
+    fn look(&self, _key: &MsgKey) -> Option<StatusLook> {
+        None
+    }
+    /// Whether one can answer it, in the chat with its author.
+    fn takes_reply(&self, _key: &MsgKey) -> bool {
+        false
+    }
+    async fn reply_to_status(&self, _key: &MsgKey, _text: &str) -> Result<()> {
+        None.supported()
+    }
     /// Posts a text status visible only to `audience` (explicit allowlist).
     async fn post_text_status(&self, text: &str, background_argb: u32, audience: Vec<String>) -> Result<()>;
     /// Posts a photo or video status visible only to `audience`.
@@ -373,9 +460,27 @@ pub trait Usernames: Send + Sync {
     async fn lookup_username(&self, username: &str) -> Result<Option<String>>;
 }
 
+/// What calls can do besides sound and pictures between two people.
+#[derive(Debug, Clone, Copy)]
+pub struct CallAbilities {
+    pub groups: bool,
+    pub links: bool,
+    /// Emoji sent to the others in the call.
+    pub reactions: bool,
+    /// More people can be brought into a call.
+    pub invites: bool,
+    /// The other person's camera can be on without ours.
+    pub one_way_video: bool,
+    /// Pictures are exchanged as [`crate::VideoData::Rgba`], not as H.264.
+    pub raw_video: bool,
+}
+
 /// Voice and video calls.
 #[async_trait]
 pub trait Calls: Send + Sync {
+    fn abilities(&self) -> CallAbilities {
+        CallAbilities { groups: true, links: true, reactions: true, invites: true, one_way_video: false, raw_video: false }
+    }
     async fn create_call_link(&self, video: bool) -> Result<String>;
     /// Starts a 1:1 call; pass video endpoints for a video call.
     async fn start_call(&self, peer: &str, video: Option<VideoEndpoints>) -> Result<String>;

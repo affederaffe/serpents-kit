@@ -162,35 +162,11 @@ impl Settings {
     }
 }
 
-/// Where the models are: `$XDG_DATA_HOME/speech-models` for all
-/// apps with this UI, as they are large. A profile of its own (`<APP>_DATA_DIR`)
-/// keeps them to itself.
+/// Where the models are: in a folder for all apps with this UI, as they are large, or
+/// else in the app's own (see [`serpents_core::shared`]).
 fn models_dir(data_dir: &Path) -> PathBuf {
     static SHARED: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let shared = SHARED.get_or_init(|| {
-        let id = serpents_core::service::get().id().to_uppercase();
-        if std::env::var_os(format!("{id}_DATA_DIR")).is_some() {
-            return None;
-        }
-        // In a Flatpak, XDG_DATA_HOME is the app's own; this folder is let in
-        // from outside (`--filesystem=xdg-data/speech-models:create`).
-        // Without it, they would be gone when the app ends: then in its own folder.
-        if ashpd::is_sandboxed() {
-            let info = std::fs::read_to_string("/.flatpak-info").unwrap_or_default();
-            let base = std::env::var_os("HOST_XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| glib::home_dir().join(".local/share"));
-            return lets_models_in(&info).then(|| base.join("speech-models"));
-        }
-        Some(glib::user_data_dir().join("speech-models"))
-    });
-    shared.clone().unwrap_or_else(|| data_dir.join("speech-models"))
-}
-
-/// Whether a Flatpak with this `/.flatpak-info` may write to the shared folder.
-fn lets_models_in(info: &str) -> bool {
-    info.lines()
-        .filter_map(|l| l.strip_prefix("filesystems="))
-        .flat_map(|l| l.split(';'))
-        .any(|f| matches!(f, "xdg-data/speech-models:create" | "xdg-data/speech-models" | "xdg-data/speech-models:rw"))
+    SHARED.get_or_init(|| serpents_core::shared::dir("speech-models")).clone().unwrap_or_else(|| data_dir.join("speech-models"))
 }
 
 /// Notes which model this app (`id`) uses, if any: another one must not remove it.
@@ -1199,13 +1175,6 @@ mod tests {
         assert_eq!(cached(&dir, &key), Some(new));
         assert!(!old.exists());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn the_shared_folder_only_if_the_sandbox_lets_it_in() {
-        assert!(lets_models_in("[Context]\nshared=network;\nfilesystems=xdg-data/speech-models:create;\n"));
-        assert!(!lets_models_in("[Context]\nfilesystems=xdg-data/speech-models:ro;xdg-music;\n"));
-        assert!(!lets_models_in("[Application]\nname=org.example.App\n"));
     }
 
     #[test]

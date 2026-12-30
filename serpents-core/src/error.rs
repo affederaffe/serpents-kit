@@ -48,6 +48,11 @@ pub enum Fault {
     CodeShown,
     ListName,
     StatusFile,
+    /// A video longer than others can see.
+    StatusTooLong,
+    /// Turned off for the account, on the phone.
+    StatusOff,
+    NobodyChosen,
     GifFile,
     Picture,
     PictureTooLarge,
@@ -124,6 +129,9 @@ impl Error {
             Fault::CodeShown => fl!("error-code-shown"),
             Fault::ListName => fl!("error-list-name"),
             Fault::StatusFile => fl!("error-status-file"),
+            Fault::StatusTooLong => fl!("error-status-too-long"),
+            Fault::StatusOff => fl!("error-status-off", service = crate::service::get().name()),
+            Fault::NobodyChosen => fl!("error-nobody-chosen"),
             Fault::GifFile => fl!("error-gif-file"),
             Fault::Picture => fl!("error-picture"),
             Fault::PictureTooLarge => fl!("error-picture-too-large"),

@@ -15,6 +15,24 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 
+/// The narrowest width from `min` to `natural` at which something is at most `height`
+/// high; `natural` if there is none.
+pub fn narrowest(min: i32, natural: i32, height: i32, height_at: impl Fn(i32) -> i32) -> i32 {
+    if height_at(natural) > height {
+        return natural;
+    }
+    let (mut lo, mut hi) = (min, natural);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if height_at(mid) <= height {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
 mod imp {
     use super::*;
 
@@ -55,21 +73,8 @@ mod imp {
                 // would get a minimum above its natural height.
                 return child.measure(orientation, for_size.min(nat_w));
             }
-            // The narrowest width at which the child fits into `for_size`.
-            let height_at = |w: i32| child.measure(gtk::Orientation::Vertical, w).0;
-            if height_at(nat_w) > for_size {
-                return (nat_w, nat_w, -1, -1);
-            }
-            let (mut lo, mut hi) = (min_w, nat_w);
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if height_at(mid) <= for_size {
-                    hi = mid;
-                } else {
-                    lo = mid + 1;
-                }
-            }
-            (lo, nat_w.max(lo), -1, -1)
+            let narrowest = narrowest(min_w, nat_w, for_size, |w| child.measure(gtk::Orientation::Vertical, w).0);
+            (narrowest, nat_w.max(narrowest), -1, -1)
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {

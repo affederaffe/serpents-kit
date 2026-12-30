@@ -1,0 +1,64 @@
+/* The colours of the app, with any theme and without one. A theme adds the files beside
+   this one that it needs, and then the values that only it knows (`Themes::apply`):
+   --theme-primary, --theme-secondary, and any of the variables below set exactly. */
+
+:root {
+  /* Black or white, whichever is seen better on a colour:
+     `color: color(from <background> var(--readable))`. That is white where the colour's
+     luminance is below 0.342 (`Color::readable_text`): from there on, black has the higher
+     contrast as people perceive it (APCA). By WCAG's older measure that would be 0.179,
+     with black on GNOME's blue, where white is easier to read. The channels come
+     first in the products: the other way round, GTK (4.24) takes them for 0 in colours
+     that are defined by `@define-color`. */
+  --readable: srgb-linear
+    clamp(0, calc((0.342 - (r * 0.2126 + g * 0.7152 + b * 0.0722)) * 100000), 1)
+    clamp(0, calc((0.342 - (r * 0.2126 + g * 0.7152 + b * 0.0722)) * 100000), 1)
+    clamp(0, calc((0.342 - (r * 0.2126 + g * 0.7152 + b * 0.0722)) * 100000), 1);
+
+  /* libadwaita always has white on the accent colour. */
+  --accent-fg-color: color(from var(--accent-bg-color) var(--readable));
+  --destructive-fg-color: color(from var(--destructive-bg-color) var(--readable));
+  --success-fg-color: color(from var(--success-bg-color) var(--readable));
+  --warning-fg-color: color(from var(--warning-bg-color) var(--readable));
+  --error-fg-color: color(from var(--error-bg-color) var(--readable));
+
+  /* Messages: ours, and those of others (cards, unless a theme colours them). */
+  --own-message: color-mix(in srgb, var(--accent-bg-color) 18%, var(--view-bg-color));
+  --own-message-text: color(from var(--own-message) var(--readable));
+  --others-message: var(--card-bg-color);
+  /* A card lets a little of the window through in the dark style, and is near its colour. */
+  --others-message-text: color(from var(--window-bg-color) var(--readable));
+  --chat-background: transparent;
+}
+
+.bubble.outgoing:not(.sticker) {
+  background-color: var(--own-message);
+  color: var(--own-message-text);
+}
+.bubble:not(.outgoing):not(.sticker) {
+  background-color: var(--others-message);
+  color: var(--others-message-text);
+}
+
+.chat-backdrop {
+  background-color: var(--chat-background);
+}
+/* Fades a picture there towards the window's colour; how much is its opacity. */
+.chat-veil {
+  background-color: var(--window-bg-color);
+}
+
+/* The initials of people without a picture, by libadwaita's colours in the middle, where
+   they are: these are the light ones (cyan, green, lime, yellow, gold, orange, beige). */
+avatar:not(.image) {
+  color: white;
+}
+avatar.color2:not(.image),
+avatar.color3:not(.image),
+avatar.color4:not(.image),
+avatar.color5:not(.image),
+avatar.color6:not(.image),
+avatar.color7:not(.image),
+avatar.color12:not(.image) {
+  color: black;
+}

@@ -60,9 +60,11 @@ like are the backend's business, in a database of its own.
 
 Speech models are large, so all apps share them: they are in
 `~/.local/share/speech-models`, where each app notes which one it uses, and
-none removes one that another needs. A Flatpak needs
-`--filesystem=xdg-data/speech-models:create` for that. An app started with
-`<APP>_DATA_DIR` keeps its models there.
+none removes one that another needs. Theme files are shared, too, in
+`~/.local/share/serpents-kit/themes`; each app has its own choice among them. A Flatpak
+needs `--filesystem=xdg-data/speech-models:create` and
+`--filesystem=xdg-data/serpents-kit:create` for that. An app without them, or started with
+`<APP>_DATA_DIR`, keeps its models and themes in its own data folder.
 
 The kit is in development: nothing is kept compatible with databases or settings
 of earlier versions. To change the tables, edit
@@ -72,17 +74,18 @@ change is a new migration.
 
 ## Themes
 
-Themes are TOML files in `<data dir>/themes`. "Save as theme file" in the settings
+Themes are TOML files in `~/.local/share/serpents-kit/themes`, for all apps with this UI. "Save as theme file" in the settings
 writes one file with the background picture in it, to pass on; "Load theme file"
 takes such a file, or one with its picture beside it.
 
 ```toml
 name = "Ocean"
 colored_icons = false        # icons, and each person's name and messages, in different colours
+contrast_links = false       # links in the GNOME colour seen best where they are, not in the primary one
 
 [colors]
 primary = "#1c71d8"          # buttons, links, ticks and your messages
-secondary = "#62a0ea"        # other people's messages and the chat background
+secondary = "#62a0ea"        # tints windows, other people's messages and the chat background
 # Optional, set exactly instead of derived from the two above:
 outgoing = "#c4dcf7"         # your messages
 outgoing_text = "#000000"
@@ -97,6 +100,14 @@ outgoing = "#1a3a5c"
 image = "ocean.jpg"          # beside the file, or "data:image/jpeg;base64,…"
 dim = 0.3                    # fades the picture towards the window colour, 0–1
 ```
+
+Text on anything coloured is black or white, whichever is easier to read (by APCA's measure of contrast), unless
+`outgoing_text` or `incoming_text` says otherwise.
+
+How it works: the rules are in fixed style files, `serpents-gtk/src/theme/*.css`; a theme
+switches on those it needs. `themes.rs` only sets the values of variables
+(`--theme-primary: #1c71d8;`), as GTK takes these from CSS alone. A style file also
+chooses black or white by itself: `color: color(from <background> var(--readable))`.
 
 Colours are `#rgb`, `#rrggbb` or `#rrggbbaa`; every key is optional, and keys
 the app does not know are ignored. Pictures may be JPEG, PNG or WebP, up to 20 MB.

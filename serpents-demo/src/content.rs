@@ -286,7 +286,7 @@ fn others(s: &mut Seed) -> Result<()> {
         range("really", TextStyle::Strikethrough),
     ];
     s.store.insert_message(&secret, None)?;
-    s.say(d, d, 4 * DAY, "The tent is dry again.")?;
+    s.say(d, d, 4 * DAY, "The tent is dry again.  \n\n")?;
     s.store.set_chat_flag(d, ChatFlag::MutedUntil, -1)?;
 
     // From someone who is not in the contacts.
@@ -334,7 +334,9 @@ fn stories(s: &mut Seed) -> Result<()> {
     s.add(STORIES, "person:emma", 5 * HOUR, photo(900, 1600, 0, Some("Good morning!")), Some("photo:900x1600:0"))?;
     s.add(STORIES, "person:emma", 3 * HOUR, text("Tea first."), None)?;
     s.add(STORIES, "person:farid", 8 * HOUR, text("First tomatoes of the year 🍅"), None)?;
-    s.add(STORIES, ME, 2 * HOUR, text("On the train"), None)?;
+    let mine = s.add(STORIES, ME, 2 * HOUR, text("On the train"), None)?;
+    s.store.record_status(&mine, &["person:anna".into(), "person:ben".into()])?;
+    s.store.note_receipt(STORIES, &mine, &Receipt { who: "person:anna".into(), delivered: 0, read: 0, played: s.now - HOUR })?;
     Ok(())
 }
 

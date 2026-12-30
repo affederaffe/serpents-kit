@@ -1,0 +1,8 @@
+/* A theme with a primary colour: it is the accent colour. */
+
+:root {
+  --accent-bg-color: var(--theme-primary);
+  /* As libadwaita derives it. */
+  --accent-color: oklab(from var(--accent-bg-color) var(--standalone-color-oklab));
+  --own-message: color-mix(in srgb, var(--accent-bg-color) 25%, var(--view-bg-color));
+}

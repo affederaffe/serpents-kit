@@ -2,13 +2,13 @@
 //! chats); a chat can only have a background picture of its own. Also the
 //! theme settings, the theme editor and the chat's picture picker.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use serpents_core::theme::{Color, Colors, ImageChange, ThemeEntry, ThemeStore};
+use serpents_core::theme::{Color, Colors, ImageChange, Theme, ThemeEntry, ThemeStore};
 
 use crate::Ui;
 use crate::i18n::fl;
@@ -22,8 +22,11 @@ pub struct Themes {
     app_theme: RefCell<Option<String>>,
     /// The chat the chat area shows (for its own picture).
     chat: RefCell<Option<String>>,
-    app_css: gtk::CssProvider,
-    chat_css: gtk::CssProvider,
+    /// The style files (see [`Sheet`]), in their order, and which are in use.
+    sheets: Vec<(Sheet, gtk::CssProvider, Cell<bool>)>,
+    /// The variables that only a theme knows, and as they are now.
+    values: gtk::CssProvider,
+    set: RefCell<String>,
 }
 
 impl Themes {
@@ -32,12 +35,12 @@ impl Themes {
             store: config.themes(),
             app_theme: RefCell::new(config.appearance.theme.clone()),
             chat: RefCell::default(),
-            app_css: gtk::CssProvider::new(),
-            chat_css: gtk::CssProvider::new(),
+            sheets: SHEETS.iter().map(|(sheet, text)| (*sheet, provider(text), Cell::default())).collect(),
+            values: gtk::CssProvider::new(),
+            set: RefCell::default(),
         };
         if let Some(display) = gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(&display, &themes.app_css, PRIORITY);
-            gtk::style_context_add_provider_for_display(&display, &themes.chat_css, PRIORITY);
+            gtk::style_context_add_provider_for_display(&display, &themes.values, PRIORITY + SHEETS.len() as u32);
         }
         themes
     }
@@ -50,7 +53,7 @@ impl Themes {
             #[strong] ui,
             move |_| ui.themes.apply(&ui)
         ));
-        // Coloured icons keep away from it.
+        // Coloured icons keep away from it, and links may have to be seen on it.
         style.connect_accent_color_notify(glib::clone!(
             #[strong] ui,
             move |_| ui.themes.apply(&ui)
@@ -103,15 +106,30 @@ impl Themes {
         self.apply(ui);
     }
 
-    /// Writes both style sheets: the app's theme for everything, and the open
-    /// chat's own picture.
+    /// Uses the style files the app's theme needs, sets its values, and shows the
+    /// background picture: the open chat's own, or else the theme's.
     pub fn apply(&self, ui: &Rc<Ui>) {
         let dark = adw::StyleManager::default().is_dark();
         let app = self.app_theme().and_then(|id| self.store.get(&id));
-        self.app_css.load_from_string(&app.as_ref().map(|e| app_css(e, dark)).unwrap_or_default());
-        let own = self.chat.borrow().as_deref().and_then(|jid| ui.backend.store().chat_background(jid)).filter(|p| Path::new(p).is_file());
-        let dim = app.map_or(serpents_core::theme::Background::default().dim, |e| e.theme.background.dim);
-        self.chat_css.load_from_string(&own.map(|p| chat_css(Path::new(&p), dim)).unwrap_or_default());
+        let theme = app.as_ref().map(|e| &e.theme);
+        let wanted = sheets(theme, system_accent(), dark);
+        if let Some(display) = gdk::Display::default() {
+            for (place, (sheet, provider, used)) in self.sheets.iter().enumerate() {
+                match (wanted.contains(sheet), used.replace(wanted.contains(sheet))) {
+                    (true, false) => gtk::style_context_add_provider_for_display(&display, provider, PRIORITY + place as u32),
+                    (false, true) => gtk::style_context_remove_provider_for_display(&display, provider),
+                    _ => {}
+                }
+            }
+        }
+        let values = theme.map(|t| root(&values(t, system_accent(), dark))).unwrap_or_default();
+        if *self.set.borrow() != values {
+            self.values.load_from_string(&values);
+            self.set.replace(values);
+        }
+        let own = self.chat.borrow().as_deref().and_then(|jid| ui.backend.store().chat_background(jid)).map(PathBuf::from).filter(|p| p.is_file());
+        let dim = theme.map_or(serpents_core::theme::Background::default().dim, |t| t.background.dim);
+        ui.chat.backdrop.show(own.as_deref().or(app.as_ref().and_then(|e| e.image.as_deref())), dim);
     }
 
     /// A theme was deleted: if it was the app's, the system's colours again.
@@ -126,46 +144,117 @@ impl Themes {
 
 // ----------------------------------------------------------------- style
 
-fn css_color(c: Color) -> String {
-    format!("rgb({} {} {} / {:.3})", c.r, c.g, c.b, f64::from(c.a) / 255.0)
+/// A style file in `theme/`: which themes need it is in [`sheets`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sheet {
+    Base,
+    Accent,
+    Surfaces,
+    SurfacesDark,
+    Vivid,
+    VividPeople,
+    VividDark,
+    VividOwn,
+    VividOwnLight,
+    Links,
 }
 
-/// The accent colour: libadwaita's variables, as it derives them itself.
-fn accent(primary: Color) -> String {
-    format!(
-        "--accent-bg-color: {}; --accent-fg-color: {}; \
-         --accent-color: oklab(from var(--accent-bg-color) var(--standalone-color-oklab));",
-        css_color(primary),
-        css_color(primary.readable_text()),
-    )
-}
-
-/// libadwaita's surface colours, which the secondary colour tints: the name
-/// (as a CSS variable, and as a named colour where libadwaita has one), the
-/// light and the dark default (as libadwaita 1.10 defines them), and how
-/// strongly it is tinted. Every background libadwaita draws is one of these,
-/// or mixed from them (disabled controls: window and view).
-const SURFACES: [(&str, bool, &str, &str, u32); 14] = [
-    ("window-bg-color", true, "#fafafb", "#222226", 8),
-    ("view-bg-color", true, "#ffffff", "#1d1d20", 8),
-    ("headerbar-bg-color", true, "#ffffff", "#2e2e32", 10),
-    // Header bars of windows not in front (libadwaita: the window colour).
-    ("headerbar-backdrop-color", true, "#fafafb", "#222226", 8),
-    ("sidebar-bg-color", true, "#ebebed", "#2e2e32", 14),
-    ("sidebar-backdrop-color", true, "#f2f2f4", "#28282c", 12),
-    ("secondary-sidebar-bg-color", true, "#f3f3f5", "#28282c", 10),
-    ("secondary-sidebar-backdrop-color", true, "#f6f6fa", "#252529", 8),
-    // Boxed lists and cards: the rows of the settings and other dialogs.
-    ("card-bg-color", true, "#ffffff", "rgb(255 255 255 / 8%)", 8),
-    ("dialog-bg-color", true, "#fafafb", "#36363a", 8),
-    ("popover-bg-color", true, "#ffffff", "#36363a", 8),
-    ("thumbnail-bg-color", true, "#ffffff", "#39393d", 8),
-    ("overview-bg-color", false, "#f3f3f5", "#28282c", 10),
-    // The selected button of a toggle group (the chat filters).
-    ("active-toggle-bg-color", false, "#ffffff", "rgb(255 255 255 / 20%)", 12),
+/// Later ones come before earlier ones.
+const SHEETS: [(Sheet, &str); 10] = [
+    (Sheet::Base, include_str!("theme/base.css")),
+    (Sheet::Accent, include_str!("theme/accent.css")),
+    (Sheet::Surfaces, include_str!("theme/surfaces.css")),
+    (Sheet::SurfacesDark, include_str!("theme/surfaces-dark.css")),
+    (Sheet::Vivid, include_str!("theme/vivid.css")),
+    (Sheet::VividPeople, include_str!("theme/vivid-people.css")),
+    (Sheet::VividDark, include_str!("theme/vivid-dark.css")),
+    (Sheet::VividOwn, include_str!("theme/vivid-own.css")),
+    (Sheet::VividOwnLight, include_str!("theme/vivid-own-light.css")),
+    (Sheet::Links, include_str!("theme/links.css")),
 ];
 
-/// The colours of a colourful theme's icons, for the light and the dark style.
+fn provider(css: &str) -> gtk::CssProvider {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(css);
+    provider
+}
+
+fn sheets(theme: Option<&Theme>, system_accent: Color, dark: bool) -> Vec<Sheet> {
+    let mut used = vec![Sheet::Base];
+    let Some(theme) = theme else { return used };
+    let colors = theme.colors_for(dark);
+    let mut add = |sheet, needed: bool| {
+        if needed {
+            used.push(sheet);
+        }
+    };
+    add(Sheet::Accent, colors.primary.is_some());
+    add(Sheet::Surfaces, colors.secondary.is_some());
+    add(Sheet::SurfacesDark, colors.secondary.is_some() && dark);
+    add(Sheet::Vivid, theme.colored_icons);
+    add(Sheet::VividPeople, theme.colored_icons && colors.incoming.is_none());
+    add(Sheet::VividDark, theme.colored_icons && dark);
+    add(Sheet::VividOwn, theme.colored_icons && colors.outgoing.is_none());
+    add(Sheet::VividOwnLight, theme.colored_icons && colors.outgoing.is_none() && is_light(colors.primary.unwrap_or(system_accent)));
+    add(Sheet::Links, theme.contrast_links);
+    used
+}
+
+/// Whether text on this colour is black.
+fn is_light(c: Color) -> bool {
+    c.readable_text() == Color::rgb(0, 0, 0)
+}
+
+/// The variables the style files leave to the theme: only colours, no rules.
+fn values(theme: &Theme, system_accent: Color, dark: bool) -> Vec<(String, Color)> {
+    let on = Backgrounds::of(theme, system_accent, dark);
+    let c = theme.colors_for(dark);
+    let mut values: Vec<(String, Color)> = Vec::new();
+    let mut set = |name: &str, color: Option<Color>| values.extend(color.map(|c| (name.to_string(), c)));
+    set("theme-primary", c.primary.map(|_| on.accent));
+    set("theme-secondary", c.secondary);
+    set("chat-background", c.chat_background);
+    // What lies below a colour that lets something through counts for the text on it.
+    let text = |background: Option<Color>, seen: Color| background.filter(|b| b.a != 255).map(|_| seen.readable_text());
+    set("own-message", c.outgoing);
+    set("own-message-text", c.outgoing_text.or_else(|| text(c.outgoing, on.outgoing)));
+    set("others-message", c.incoming);
+    set("others-message-text", c.incoming_text.or_else(|| text(c.incoming, on.incoming).or(c.incoming.map(Color::readable_text))));
+    // Where each person has a colour.
+    set("theme-others-text", c.incoming_text);
+    if theme.contrast_links {
+        set("link-window", Some(link_color(on.window)));
+        set("link-own", Some(link_color(on.outgoing)));
+        set("link-others", Some(link_color(on.incoming)));
+        for (i, background) in on.senders.iter().enumerate() {
+            set(&format!("link-person-{i}"), Some(link_color(*background)));
+        }
+    }
+    if theme.colored_icons {
+        for (mark, tint) in mark_tints(on.accent, dark) {
+            set(mark, tint_color(tint, dark));
+        }
+    }
+    values
+}
+
+/// GTK takes the values of variables only as CSS.
+fn root(values: &[(String, Color)]) -> String {
+    if values.is_empty() {
+        return String::new();
+    }
+    let values: String = values.iter().map(|(name, color)| format!(" --{name}: {color};")).collect();
+    format!(":root {{{values} }}")
+}
+
+/// libadwaita's colours for windows and for lists and texts, light and dark, and how much
+/// of the secondary colour `theme/surfaces.css` puts into them, in percent.
+const WINDOW: (u32, u32) = (0xfafafb, 0x222226);
+const VIEW: (u32, u32) = (0xffffff, 0x1d1d20);
+const SURFACE_SHARE: u32 = 8;
+
+/// The colours of a colourful theme's icons, for the light and the dark style: those of
+/// `theme/vivid.css` and `theme/vivid-dark.css`.
 const TINTS: [(&str, &str, &str); 7] = [
     ("blue", "#1a6fe0", "#6cb0ff"),
     ("green", "#128a3e", "#4be07f"),
@@ -176,51 +265,117 @@ const TINTS: [(&str, &str, &str); 7] = [
     ("teal", "#0a8596", "#45dcec"),
 ];
 
-/// Coloured icons (widgets with a class `tint-…`, see [`crate::util::tint`]),
-/// the pages at the bottom of the window and of the settings, people's names
-/// and messages. `accent`: the accent colour, which the unread numbers have.
-fn colorful_css(colors: &Colors, accent: Color, dark: bool) -> String {
-    let mut css = String::from(":root {");
-    for (name, light, night) in TINTS {
-        css.push_str(&format!(" --tint-{name}: {};", if dark { night } else { light }));
+fn tint_color(name: &str, dark: bool) -> Option<Color> {
+    TINTS.iter().find(|t| t.0 == name).and_then(|t| Color::parse(if dark { t.2 } else { t.1 }))
+}
+
+// ----------------------------------------------------------------- links
+
+/// The colours of GNOME's palette (https://developer.gnome.org/hig/reference/palette.html),
+/// without its greys: a link in one of those would look like text.
+const PALETTE: [u32; 35] = [
+    0x99c1f1, 0x62a0ea, 0x3584e4, 0x1c71d8, 0x1a5fb4, // blue
+    0x8ff0a4, 0x57e389, 0x33d17a, 0x2ec27e, 0x26a269, // green
+    0xf9f06b, 0xf8e45c, 0xf6d32d, 0xf5c211, 0xe5a50a, // yellow
+    0xffbe6f, 0xffa348, 0xff7800, 0xe66100, 0xc64600, // orange
+    0xf66151, 0xed333b, 0xe01b24, 0xc01c28, 0xa51d2d, // red
+    0xdc8add, 0xc061cb, 0x9141ac, 0x813d9c, 0x613583, // purple
+    0xcdab8f, 0xb5835a, 0x986a44, 0x865e3c, 0x63452c, // brown
+];
+
+/// The colour of GNOME's palette that is seen best on `background`.
+fn link_color(background: Color) -> Color {
+    let palette = PALETTE.map(Color::from_u32);
+    palette.into_iter().max_by(|a, b| a.contrast_on(background).total_cmp(&b.contrast_on(background))).unwrap_or(palette[0])
+}
+
+/// `percent` of `a` in `b`, as CSS's `color-mix(in srgb, …)`.
+fn mix(a: Color, percent: u32, b: Color) -> Color {
+    let part = |a: u8, b: u8| ((u32::from(a) * percent + u32::from(b) * (100 - percent)) as f64 / 100.0).round() as u8;
+    Color::rgb(part(a.r, b.r), part(a.g, b.g), part(a.b, b.b))
+}
+
+/// The colour of our own messages with coloured icons, as `theme/vivid-own.css` has it.
+fn own_bubble(accent: Color) -> Color {
+    let linear = |c: u8| {
+        let c = f64::from(c) / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let (r, g, b) = (linear(accent.r), linear(accent.g), linear(accent.b));
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    let light = (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s).min(0.54);
+    let a = (1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s) * 1.25;
+    let b = (0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s) * 1.25;
+    let l = (light + 0.3963377774 * a + 0.2158037573 * b).powi(3);
+    let m = (light - 0.1055613458 * a - 0.0638541728 * b).powi(3);
+    let s = (light - 0.0894841775 * a - 1.2914855480 * b).powi(3);
+    let back = |c: f64| {
+        let c = c.clamp(0.0, 1.0);
+        ((if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }) * 255.0).round() as u8
+    };
+    Color::rgb(
+        back(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+        back(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+        back(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s),
+    )
+}
+
+/// How much of the accent colour is in our own messages (`theme/base.css`; with a theme's
+/// own primary colour, `theme/accent.css`), and of the secondary colour in those of others
+/// (`theme/surfaces.css`), in percent.
+const OWN_SHARE: (u32, u32) = (18, 25);
+const OTHERS_SHARE: u32 = 14;
+
+/// The same for a person's colour in their messages (`theme/vivid-people.css`).
+fn tint_share(dark: bool) -> u32 {
+    if dark { 12 } else { 10 }
+}
+
+/// What one sees where `c` lets something of `below` through.
+fn over(c: Color, below: Color) -> Color {
+    mix(Color::rgb(c.r, c.g, c.b), (u32::from(c.a) * 100 + 127) / 255, below)
+}
+
+/// The colours that text stands on, as they are seen: to choose colours for links and
+/// marks, which CSS cannot. The rest is up to the style files.
+struct Backgrounds {
+    accent: Color,
+    window: Color,
+    outgoing: Color,
+    incoming: Color,
+    /// By the class `sender-…`, where each person's messages have a colour.
+    senders: Vec<Color>,
+}
+
+impl Backgrounds {
+    fn of(theme: &Theme, system_accent: Color, dark: bool) -> Self {
+        let colors = theme.colors_for(dark);
+        let colorful = theme.colored_icons;
+        let surface = |(light, night): (u32, u32)| {
+            let plain = Color::from_u32(if dark { night } else { light });
+            colors.secondary.map_or(plain, |s| mix(s, SURFACE_SHARE, plain))
+        };
+        let (window, view) = (surface(WINDOW), surface(VIEW));
+        let accent = over(colors.primary.unwrap_or(system_accent), window);
+        let outgoing = match colors.outgoing {
+            Some(c) => over(c, window),
+            None if colorful && is_light(accent) => accent,
+            None if colorful => own_bubble(accent),
+            None => mix(accent, if colors.primary.is_some() { OWN_SHARE.1 } else { OWN_SHARE.0 }, view),
+        };
+        let incoming = match (colors.incoming, colors.secondary) {
+            (Some(c), _) => over(c, window),
+            (None, Some(s)) => mix(s, OTHERS_SHARE, view),
+            // A card; in the dark style it only lightens what is below it.
+            (None, None) if dark => mix(Color::rgb(255, 255, 255), 8, window),
+            (None, None) => Color::rgb(255, 255, 255),
+        };
+        let tints = TINTS.iter().take(if colorful && colors.incoming.is_none() { crate::util::SENDER_COLORS } else { 0 });
+        let senders = tints.filter_map(|(_, light, night)| Color::parse(if dark { night } else { light })).map(|c| mix(c, tint_share(dark), view)).collect();
+        Self { accent, window, outgoing, incoming, senders }
     }
-    css.push_str(" }\n");
-    for (name, ..) in TINTS {
-        // Not the menu of a menu button.
-        css.push_str(&format!(
-            "image.tint-{name}, button.tint-{name} image, menubutton.tint-{name} > button image {{ color: var(--tint-{name}); }}\n"
-        ));
-    }
-    for (i, name) in ["blue", "green", "orange", "pink", "teal", "red"].iter().enumerate() {
-        css.push_str(&format!("viewswitcher > button:nth-child({}) image {{ color: var(--tint-{name}); }}\n", i + 1));
-    }
-    // A person's messages in their colour; the name, on them, in a shade that
-    // is still easy to read (4.5:1, as for the own messages below).
-    let (percent, shade) = if dark { (12, "l") } else { (10, "min(l, 0.47)") };
-    for (i, (name, ..)) in TINTS.iter().enumerate().take(crate::util::SENDER_COLORS) {
-        css.push_str(&format!("label.sender-{i} {{ color: oklch(from var(--tint-{name}) {shade} c h); }}\n"));
-        if colors.incoming.is_none() {
-            css.push_str(&format!(
-                ".bubble.sender-{i}:not(.sticker) {{ background-color: color-mix(in srgb, var(--tint-{name}) {percent}%, var(--view-bg-color)); }}\n"
-            ));
-        }
-    }
-    // Our own in the accent colour, stronger, with white text; what is in the
-    // accent colour elsewhere is white on it.
-    if colors.outgoing.is_none() {
-        css.push_str(
-            ":root { --own-bubble: oklch(from var(--accent-bg-color) min(l, 0.54) calc(c * 1.25) h); }\n\
-             .bubble.outgoing:not(.sticker) { background-color: var(--own-bubble); color: white; \
-             --accent-color: white; --accent-bg-color: white; --accent-fg-color: var(--own-bubble); --dim-opacity: 80%; }\n\
-             .bubble.outgoing:not(.sticker) label.quote-sender, .bubble.outgoing:not(.sticker) .ticks.failed { color: white; }\n\
-             .bubble.outgoing:not(.sticker) .ticks { opacity: 0.9; }\n\
-             .bubble.outgoing.replying { outline-color: var(--own-bubble); }\n",
-        );
-    }
-    for (mark, name) in mark_tints(accent, dark) {
-        css.push_str(&format!("image.{mark} {{ color: var(--tint-{name}); }}\n"));
-    }
-    css
 }
 
 /// The marks of a chat in the list, beside its unread number, with the colours
@@ -236,7 +391,7 @@ const APART: f64 = 30.0;
 /// Which colour each mark gets, so that it is not taken for the unread number in
 /// the accent colour, nor for another mark.
 fn mark_tints(accent: Color, dark: bool) -> [(&'static str, &'static str); 3] {
-    let hue_of = |name: &str| TINTS.iter().find(|t| t.0 == name).and_then(|t| Color::parse(if dark { t.2 } else { t.1 })).and_then(hue);
+    let hue_of = |name: &str| tint_color(name, dark).and_then(hue);
     let mut taken: Vec<f64> = hue(accent).into_iter().collect();
     MARKS.map(|(mark, names)| {
         // How far a colour is from the nearest one taken.
@@ -269,85 +424,6 @@ fn system_accent() -> Color {
     let c = adw::StyleManager::default().accent_color_rgba();
     let byte = |c: f32| (c * 255.0).round() as u8;
     Color::rgb(byte(c.red()), byte(c.green()), byte(c.blue()))
-}
-
-/// A background picture faded towards the window colour by `dim` (0–1).
-fn picture_css(picture: &Path, dim: f64) -> String {
-    // A file URI is percent-encoded: no quote can end the string early.
-    let uri = gio::File::for_path(picture).uri().replace(['"', '\\'], "");
-    let veil = format!("color-mix(in srgb, var(--window-bg-color) {}%, transparent)", (dim * 100.0).round());
-    format!(
-        "background-image: linear-gradient({veil}, {veil}), url(\"{uri}\"); \
-         background-size: cover; background-position: center; background-repeat: no-repeat; "
-    )
-}
-
-/// The app's theme, for every window, pane and dialog: the primary colour as
-/// the accent colour, the secondary one tinting the surfaces, the bubbles,
-/// and the chats' background colour and picture.
-fn app_css(entry: &ThemeEntry, dark: bool) -> String {
-    let colors: Colors = entry.theme.colors_for(dark);
-    let mut css = String::new();
-    let mut root = String::new();
-    if let Some(p) = colors.primary {
-        css.push_str(&format!("@define-color accent_bg_color {};\n@define-color accent_fg_color {};\n", css_color(p), css_color(p.readable_text())));
-        root.push_str(&accent(p));
-    }
-    if let Some(s) = colors.secondary {
-        for (name, named, light, night, percent) in SURFACES {
-            let tinted = format!("color-mix(in srgb, {} {percent}%, {})", css_color(s), if dark { night } else { light });
-            root.push_str(&format!(" --{name}: {tinted};"));
-            // Widgets that use the named colour, and libadwaita's own
-            // variables, which are defined from them.
-            if named {
-                css.push_str(&format!("@define-color {} {tinted};\n", name.replace('-', "_")));
-            }
-        }
-    }
-    if !root.is_empty() {
-        css.push_str(&format!(":root {{ {root} }}\n"));
-    }
-    let bubble = |selector: &str, fill: Option<Color>, mix: Option<Color>, percent: u32, text: Option<Color>| {
-        let background = match (fill, mix) {
-            (Some(c), _) => Some(css_color(c)),
-            (None, Some(c)) => Some(format!("color-mix(in srgb, {} {percent}%, var(--view-bg-color))", css_color(c))),
-            (None, None) => None,
-        };
-        let text = text.or(fill.map(Color::readable_text));
-        let mut rule = String::new();
-        if let Some(b) = background {
-            rule.push_str(&format!("background-color: {b}; "));
-        }
-        if let Some(t) = text {
-            rule.push_str(&format!("color: {}; ", css_color(t)));
-        }
-        if rule.is_empty() { String::new() } else { format!("{selector} {{ {rule}}}\n") }
-    };
-    css.push_str(&bubble(".bubble.outgoing:not(.sticker)", colors.outgoing, colors.primary, 25, colors.outgoing_text));
-    css.push_str(&bubble(".bubble:not(.outgoing):not(.sticker)", colors.incoming, colors.secondary, 14, colors.incoming_text));
-    let mut backdrop = String::new();
-    match (colors.chat_background, colors.secondary) {
-        (Some(c), _) => backdrop.push_str(&format!("background-color: {}; ", css_color(c))),
-        (None, Some(c)) => {
-            backdrop.push_str(&format!("background-color: color-mix(in srgb, {} 10%, var(--window-bg-color)); ", css_color(c)))
-        }
-        (None, None) => {}
-    }
-    if let Some(image) = &entry.image {
-        backdrop.push_str(&picture_css(image, entry.theme.background.dim));
-    }
-    if !backdrop.is_empty() {
-        css.push_str(&format!(".chat-backdrop {{ {backdrop}}}\n"));
-    }
-    if entry.theme.colored_icons {
-        css.push_str(&colorful_css(&colors, colors.primary.unwrap_or_else(system_accent), dark));
-    }
-    css
-}
-
-/// The open chat's own background picture, over the app theme's.
-fn chat_css(picture: &Path, dim: f64) -> String {
-    format!(".kit-chat .chat-backdrop {{ {}}}\n", picture_css(picture, dim))
 }
 
 /// Copies a picture for a chat's background into the data directory (the
@@ -707,6 +783,8 @@ fn editor(ui: &Rc<Ui>, parent: &impl IsA<gtk::Widget>, entry: Option<&ThemeEntry
     colors.add(&more);
     let colored = adw::SwitchRow::builder().title(fl!("colored-icons")).subtitle(fl!("colored-icons-subtitle")).active(theme.colored_icons).build();
     colors.add(&colored);
+    let links = adw::SwitchRow::builder().title(fl!("contrast-links")).subtitle(fl!("contrast-links-subtitle")).active(theme.contrast_links).build();
+    colors.add(&links);
     page.add(&colors);
 
     let background = adw::PreferencesGroup::builder().title(fl!("background-picture")).build();
@@ -818,6 +896,7 @@ fn editor(ui: &Rc<Ui>, parent: &impl IsA<gtk::Widget>, entry: Option<&ThemeEntry
                 chat_background: chat_background.value(),
             };
             theme.colored_icons = colored.is_active();
+            theme.contrast_links = links.is_active();
             theme.background.dim = dim.value() / 100.0;
             // A copy of a built-in theme has no picture yet: nothing to keep.
             match ui.themes.store().save(editing.as_deref(), &theme, change.take()) {
@@ -911,62 +990,129 @@ pub fn background_group(ui: &Rc<Ui>, jid: &str) -> adw::PreferencesGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serpents_core::theme::Theme;
 
-    fn entry(colors: Colors, image: Option<&str>) -> ThemeEntry {
-        ThemeEntry {
-            id: "t".into(),
-            theme: Theme { name: "T".into(), colors, ..Theme::default() },
-            image: image.map(Into::into),
-            builtin: false,
+    fn theme(colors: Colors) -> Theme {
+        Theme { name: "T".into(), colors, ..Theme::default() }
+    }
+
+    fn css(sheet: Sheet) -> &'static str {
+        SHEETS.iter().find(|(s, _)| *s == sheet).unwrap().1
+    }
+
+    const BLUE: Color = Color::from_u32(0x3584e4);
+
+    #[test]
+    fn a_theme_uses_the_files_it_needs() {
+        use Sheet::*;
+        assert_eq!(sheets(None, BLUE, true), [Base]);
+        assert_eq!(sheets(Some(&theme(Colors::default())), BLUE, true), [Base]);
+        let both = Colors { primary: Some(BLUE), secondary: Some(BLUE), ..Colors::default() };
+        assert_eq!(sheets(Some(&theme(both.clone())), BLUE, false), [Base, Accent, Surfaces]);
+        assert_eq!(sheets(Some(&theme(both)), BLUE, true), [Base, Accent, Surfaces, SurfacesDark]);
+        // Those with an accent colour of their own leave backgrounds alone.
+        for entry in serpents_core::theme::builtin() {
+            for dark in [false, true] {
+                let used = sheets(Some(&entry.theme), BLUE, dark);
+                assert!(!used.contains(&Surfaces), "{}", entry.id);
+                assert_eq!(used.contains(&Accent), entry.id != "builtin:vivid");
+                assert_eq!(used.contains(&VividDark), dark && entry.id == "builtin:vivid");
+            }
         }
+        // What a theme says itself about messages comes before the colourful ones.
+        let colorful = |colors| Theme { colored_icons: true, ..theme(colors) };
+        assert_eq!(sheets(Some(&colorful(Colors::default())), BLUE, false), [Base, Vivid, VividPeople, VividOwn]);
+        assert_eq!(sheets(Some(&colorful(Colors { incoming: Some(BLUE), outgoing: Some(BLUE), ..Colors::default() })), BLUE, false), [Base, Vivid]);
+        // A light accent colour, whoever says it.
+        let lemon = Color::from_u32(0xf6d32d);
+        assert!(sheets(Some(&colorful(Colors { primary: Some(lemon), ..Colors::default() })), BLUE, false).contains(&VividOwnLight));
+        assert!(sheets(Some(&colorful(Colors::default())), lemon, false).contains(&VividOwnLight));
+        // In the order in which they are loaded.
+        assert!(SHEETS.iter().map(|(s, _)| *s as usize).eq(0..SHEETS.len()));
+    }
+
+    /// Whatever is in the accent colour has the same text on it, our own messages too.
+    #[test]
+    fn one_text_colour_for_an_accent_colour() {
+        let (black, white) = (Color::rgb(0, 0, 0), Color::rgb(255, 255, 255));
+        let vivid = |primary| Theme { colored_icons: true, ..theme(Colors { primary: Some(primary), ..Colors::default() }) };
+        // GNOME's accent colours and the themes' own, and light ones.
+        let gnome = [0x3584e4, 0x2190a4, 0x3a944a, 0xc88800, 0xed5b00, 0xe62d42, 0xd56199, 0x9141ac, 0x6f8396, 0x008a6e, 0x1c71d8, 0x813d9c, 0xc64600];
+        let light = [0xf6d32d, 0x8ff0a4, 0x99c1f1, 0xffffff, 0xffbe6f];
+        for (colors, text) in [(&gnome[..], white), (&light[..], black)] {
+            for accent in colors.iter().map(|c| Color::from_u32(*c)) {
+                for dark in [false, true] {
+                    let on = Backgrounds::of(&vivid(accent), BLUE, dark);
+                    assert_eq!((on.accent.readable_text(), on.outgoing.readable_text()), (text, text), "{accent}");
+                }
+            }
+        }
+        // The files have the same limit.
+        assert_eq!(css(Sheet::Base).matches("calc((0.342 - (r * 0.2126").count(), 3);
+        assert_eq!(Color::rgb(159, 159, 159).readable_text(), black);
+        assert_eq!(Color::rgb(158, 158, 158).readable_text(), white);
     }
 
     #[test]
-    fn the_app_theme_styles_everything_and_a_chat_only_its_picture() {
-        let blue = Color::rgb(0x1c, 0x71, 0xd8);
-        let teal = Color::rgb(0x26, 0xa2, 0x69);
-        let colors = Colors { primary: Some(blue), secondary: Some(teal), ..Colors::default() };
-        let app = app_css(&entry(colors, None), false);
-        // Accent and surfaces for every window, pane and dialog.
-        assert!(app.contains(":root {"), "{app}");
-        assert!(app.contains("--accent-bg-color: rgb(28 113 216 / 1.000)"), "{app}");
-        assert!(app.contains("--accent-fg-color: rgb(255 255 255 / 1.000)"), "{app}");
-        for surface in [
-            "window-bg-color",
-            "view-bg-color",
-            "sidebar-bg-color",
-            "dialog-bg-color",
-            "headerbar-bg-color",
-            "headerbar-backdrop-color",
-            "popover-bg-color",
-            "card-bg-color",
-            "active-toggle-bg-color",
-        ] {
-            assert!(app.contains(&format!("--{surface}: color-mix(in srgb, rgb(38 162 105 / 1.000)")), "{surface}: {app}");
+    fn only_values_are_made_here() {
+        let of = |colors, dark| root(&values(&theme(colors), BLUE, dark));
+        assert_eq!(of(Colors::default(), false), "");
+        assert_eq!(of(Colors { primary: Some(BLUE), secondary: Some(BLUE), ..Colors::default() }, false), ":root { --theme-primary: #3584e4; --theme-secondary: #3584e4; }");
+        // What a theme says itself; and colours that are hardly there.
+        let own = |outgoing: &str, text| Colors { outgoing: Color::parse(outgoing), outgoing_text: text, ..Colors::default() };
+        assert_eq!(of(own("#c4dcf7", None), false), ":root { --own-message: #c4dcf7; }");
+        assert_eq!(of(own("#ffffff", Some(BLUE)), false), ":root { --own-message: #ffffff; --own-message-text: #3584e4; }");
+        assert_eq!(of(own("#ffffff10", None), true), ":root { --own-message: #ffffff10; --own-message-text: #ffffff; }");
+        assert_eq!(of(Colors { incoming: Some(Color::rgb(32, 32, 32)), ..Colors::default() }, false), ":root { --others-message: #202020; --others-message-text: #ffffff; }");
+        // Every name is one that a file knows.
+        let everything = Colors { primary: Some(BLUE), secondary: Some(BLUE), outgoing_text: Some(BLUE), incoming_text: Some(BLUE), chat_background: Some(BLUE), ..Colors::default() };
+        let full = Theme { colored_icons: true, contrast_links: true, ..theme(everything) };
+        let all = values(&full, BLUE, false);
+        assert_eq!(all.iter().filter(|(n, _)| n.starts_with("link-")).count(), 3 + crate::util::SENDER_COLORS);
+        for (name, _) in all {
+            assert!(SHEETS.iter().any(|(_, css)| css.contains(&format!("var(--{name}")) || css.contains(&format!("--{name}:"))), "{name}");
         }
-        // Also as libadwaita's named colours, which some widgets use.
-        assert!(app.contains("@define-color card_bg_color color-mix(in srgb, rgb(38 162 105 / 1.000) 8%, #ffffff);"), "{app}");
-        assert!(!app.contains("@define-color active_toggle"), "{app}");
-        // Bubbles and the chat background, not limited to one chat.
-        assert!(app.contains("\n.bubble.outgoing:not(.sticker) { background-color: color-mix(in srgb, rgb(28 113 216 / 1.000) 25%"), "{app}");
-        assert!(app.contains("\n.chat-backdrop { background-color"), "{app}");
-        assert!(!app.contains(".kit-chat"), "{app}");
-        // The dark style tints the dark surfaces.
-        assert!(app_css(&entry(Colors { secondary: Some(teal), ..Colors::default() }, None), true).contains("#222226"));
-        assert_eq!(app_css(&entry(Colors::default(), None), false), "");
+    }
 
-        // Set exactly: the text gets a readable colour of its own.
-        let colors = Colors { incoming: Some(Color::rgb(0x20, 0x20, 0x20)), ..Colors::default() };
-        let app = app_css(&entry(colors, Some("/tmp/my \"pic\".jpg")), false);
-        assert!(app.contains("background-color: rgb(32 32 32 / 1.000); color: rgb(255 255 255 / 1.000);"), "{app}");
-        assert!(app.contains("url(\"file:///tmp/my%20%22pic%22.jpg\")") || app.contains("url(\"file:///tmp/my%20pic.jpg\")"), "{app}");
-        assert!(app.contains("var(--window-bg-color) 30%"), "{app}");
+    /// The numbers that are here and there.
+    #[test]
+    fn the_files_say_the_same() {
+        for (name, light, night) in TINTS {
+            assert!(css(Sheet::Vivid).contains(&format!("--tint-{name}: {light};")), "{name}");
+            assert!(css(Sheet::VividDark).contains(&format!("--tint-{name}: {night};")), "{name}");
+        }
+        for (i, (name, ..)) in TINTS.iter().enumerate().take(crate::util::SENDER_COLORS) {
+            assert!(css(Sheet::VividPeople).contains(&format!(".bubble.sender-{i} {{\n  --person: var(--tint-{name});")), "{name}");
+            assert!(css(Sheet::Links).contains(&format!("--link-person-{i}")));
+        }
+        for (mark, _) in MARKS {
+            assert!(css(Sheet::Vivid).contains(&format!("image.{mark} {{\n  color: var(--{mark});")), "{mark}");
+        }
+        let share = |of: &str, percent: u32, into: &str| format!("color-mix(in srgb, var(--{of}) {percent}%, {into})");
+        assert!(css(Sheet::Base).contains(&share("accent-bg-color", OWN_SHARE.0, "var(--view-bg-color)")));
+        assert!(css(Sheet::Accent).contains(&share("accent-bg-color", OWN_SHARE.1, "var(--view-bg-color)")));
+        assert!(css(Sheet::Surfaces).contains(&share("theme-secondary", OTHERS_SHARE, "var(--view-bg-color)")));
+        assert!(css(Sheet::Surfaces).contains(&share("theme-secondary", SURFACE_SHARE, "@window_bg_color")));
+        assert!(css(Sheet::Surfaces).contains(&share("theme-secondary", SURFACE_SHARE, "@view_bg_color")));
+        assert!(css(Sheet::VividPeople).contains(&format!("--person-share: {}%;", tint_share(false))));
+        assert!(css(Sheet::VividDark).contains(&format!("--person-share: {}%;", tint_share(true))));
+    }
 
-        // A chat: its picture, nothing else.
-        let chat = chat_css(Path::new("/data/chat-backgrounds/a.jpg"), 0.3);
-        assert!(chat.starts_with(".kit-chat .chat-backdrop { background-image:"), "{chat}");
-        assert!(!chat.contains("color:") && !chat.contains("--accent") && !chat.contains("bubble"), "{chat}");
+    #[test]
+    fn contrast_links_are_seen_everywhere() {
+        let gnome = |c: Color| PALETTE.contains(&(u32::from(c.r) << 16 | u32::from(c.g) << 8 | u32::from(c.b)));
+        // GNOME's accent colours, on our own bubbles in either way.
+        for accent in ["#3584e4", "#2190a4", "#3a944a", "#c88800", "#ed5b00", "#e62d42", "#d56199", "#9141ac", "#6f8396"] {
+            let accent = Color::parse(accent).unwrap();
+            let own = own_bubble(accent);
+            for background in [own, mix(accent, 18, Color::from_u32(VIEW.0)), mix(accent, 18, Color::from_u32(VIEW.1))] {
+                let link = link_color(background);
+                // What APCA asks for so that text of this size is easy to read.
+                assert!(gnome(link) && link.contrast_on(background) >= 0.6, "{link} on {background}: {}", link.contrast_on(background));
+            }
+        }
+        // As CSS computes it (within rounding).
+        let own = own_bubble(BLUE);
+        assert!(own.b > 200 && own.r < 60, "{own}");
     }
 
     #[test]

@@ -40,11 +40,20 @@ pub trait Service: Send + Sync {
     fn is_placeholder(&self, _name: &str) -> bool {
         false
     }
+    /// Whether what goes after a day is called a story there, not a status.
+    fn says_stories(&self) -> bool {
+        false
+    }
     /// Whether people who are not saved are shown by the name they gave
     /// themselves, as it is. Otherwise by their number, and that name with a `~`.
     fn trusts_own_names(&self) -> bool {
         false
     }
+}
+
+/// For the texts that name them: whether this service says "story" or "status".
+pub fn stories() -> &'static str {
+    if get().says_stories() { "yes" } else { "no" }
 }
 
 static SERVICE: OnceLock<&'static dyn Service> = OnceLock::new();

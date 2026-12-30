@@ -29,6 +29,9 @@ impl Service for Demo {
             _ => ChatKind::Direct,
         }
     }
+    fn says_stories(&self) -> bool {
+        true
+    }
     fn status_chat(&self) -> &'static str {
         STORIES
     }

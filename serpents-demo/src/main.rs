@@ -49,7 +49,12 @@ fn main() -> glib::ExitCode {
         start: |config| {
             let (demo, events) = backend::Demo::start(config, !asked_for("--plain"), !asked_for("--link"))?;
             if asked_for("--walk") {
-                walk::start(!asked_for("--plain"), asked_for("--link"));
+                walk::start(match () {
+                    () if asked_for("--end") => walk::Walk::End,
+                    () if asked_for("--link") => walk::Walk::Link,
+                    () if asked_for("--plain") => walk::Walk::Plain,
+                    () => walk::Walk::All,
+                });
             }
             Ok((Arc::new(demo), events))
         },
@@ -60,6 +65,7 @@ fn main() -> glib::ExitCode {
             empty_note: || "Everything here is made up.".into(),
         },
         switches: Vec::new,
+        harmless: &[],
     }, &["serpents-demo".into()]);
     if let Some(dir) = own_dir {
         let _ = std::fs::remove_dir_all(dir);

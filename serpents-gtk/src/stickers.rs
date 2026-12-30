@@ -42,10 +42,9 @@ struct RawFrame {
     delay_ms: u32,
 }
 
-/// Decodes a sticker file (animated or still WebP, or any image) scaled to fit `size`.
-fn decode_blocking(path: &std::path::Path, size: u32) -> Option<Vec<RawFrame>> {
+/// Decodes a sticker (WebP or PNG, animated or still, or any image) scaled to fit `size`.
+fn decode_blocking(data: &[u8], size: u32) -> Option<Vec<RawFrame>> {
     use image::AnimationDecoder;
-    let data = std::fs::read(path).ok()?;
     let fit = |img: image::RgbaImage, delay_ms: u32| {
         let (w, h) = img.dimensions();
         let scale = (size as f32 / w.max(h) as f32).min(1.0);
@@ -57,11 +56,13 @@ fn decode_blocking(path: &std::path::Path, size: u32) -> Option<Vec<RawFrame>> {
         let (width, height) = img.dimensions();
         RawFrame { rgba: img.into_raw(), width, height, delay_ms }
     };
-    if let Ok(dec) = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&data))
-        && dec.has_animation()
-    {
-        let frames: Vec<RawFrame> = dec
-            .into_frames()
+    let webp = || image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(data)).ok().filter(|d| d.has_animation()).map(|d| d.into_frames());
+    let png = || {
+        let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(data)).ok()?;
+        decoder.is_apng().ok()?.then(|| decoder.apng().ok())?.map(|d| d.into_frames())
+    };
+    if let Some(moving) = webp().or_else(png) {
+        let frames: Vec<RawFrame> = moving
             .take(300)
             .filter_map(|f| f.ok())
             .map(|f| {
@@ -70,19 +71,28 @@ fn decode_blocking(path: &std::path::Path, size: u32) -> Option<Vec<RawFrame>> {
                 fit(f.into_buffer(), ms)
             })
             .collect();
-        return (!frames.is_empty()).then_some(frames);
+        if !frames.is_empty() {
+            return Some(frames);
+        }
     }
-    let img = image::load_from_memory(&data).ok()?.to_rgba8();
+    let img = image::load_from_memory(data).ok()?.to_rgba8();
     Some(vec![fit(img, 0)])
 }
 
 /// The frames of `path` at `size`, decoded on a worker thread (cached).
 async fn frames(path: PathBuf, size: i32) -> Option<Frames> {
-    let key = (path.to_string_lossy().into_owned(), size);
+    let name = path.to_string_lossy().into_owned();
+    frames_of(name, move || std::fs::read(path).ok(), size).await
+}
+
+/// The same of a picture that `read` gets, on the worker thread; `name`: what it is
+/// remembered by.
+async fn frames_of(name: String, read: impl FnOnce() -> Option<Vec<u8>> + Send + 'static, size: i32) -> Option<Frames> {
+    let key = (name, size);
     if let Some(f) = DECODED.with_borrow_mut(|c| c.get(&key).cloned()) {
         return Some(f);
     }
-    let raw = gio::spawn_blocking(move || decode_blocking(&path, size as u32)).await.ok()??;
+    let raw = gio::spawn_blocking(move || decode_blocking(&read()?, size as u32)).await.ok()??;
     let frames: Frames = Rc::new(
         raw.into_iter()
             .map(|f| {
@@ -309,7 +319,17 @@ pub fn message_sticker(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
 /// Menu entries for a sticker message (favourite), added to `menu`; their
 /// actions go into `group`.
 pub fn message_menu(ui: &Rc<Ui>, m: &ChatMessage, menu: &gio::Menu, group: &gio::SimpleActionGroup) {
-    let Some(sticker) = ui.backend.stickers().and_then(|s| s.sticker_of_message(&m.key)) else { return };
+    let Some(stickers) = ui.backend.stickers() else { return };
+    if let Some(pack) = stickers.pack_of_message(&m.key) {
+        menu.insert(2, Some(&fl!("sticker-pack-view")), Some("msg.sticker-pack"));
+        let action = gio::SimpleAction::new("sticker-pack", None);
+        action.connect_activate(glib::clone!(
+            #[strong] ui,
+            move |_, _| show_pack(&ui, &pack)
+        ));
+        group.add_action(&action);
+    }
+    let Some(sticker) = stickers.sticker_of_message(&m.key) else { return };
     let label = if sticker.favourite { fl!("remove-from-favourites") } else { fl!("add-to-favourites") };
     // After "Reply" and "React", as WhatsApp puts it near the top.
     menu.insert(2, Some(&label), Some("msg.sticker-favourite"));
@@ -346,6 +366,7 @@ enum Tab {
 /// the favourites, every pack (installed here, or of our stickers) and the
 /// sticker store.
 pub fn attach_panel(ui: &Rc<Ui>, button: &gtk::MenuButton) {
+    LINKS.set(Rc::downgrade(ui));
     let popover = gtk::Popover::new();
     popover.add_css_class("sticker-panel");
     button.set_popover(Some(&popover));
@@ -557,6 +578,9 @@ fn store_view(ui: &Rc<Ui>, popover: &gtk::Popover) -> gtk::Widget {
     spinner.set_size_request(32, 32);
     spinner.set_margin_top(24);
     let page = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    if ui.backend.stickers().is_some_and(|s| s.shares_packs()) {
+        page.append(&link_entry(ui, popover));
+    }
     page.append(&spinner);
     page.append(&list);
     let (list, spinner, popover) = (list.downgrade(), spinner.downgrade(), popover.downgrade());
@@ -601,8 +625,10 @@ fn store_row(ui: &Rc<Ui>, pack: &StickerPackInfo, popover: &glib::WeakRef<gtk::P
         glib::spawn_future_local(glib::clone!(
             #[strong(rename_to = backend)] ui.backend,
             async move {
-                if let (Ok(bytes), Some(icon)) = (async { backend.stickers().supported()?.sticker_image(&tray).await }.await, icon.upgrade()) {
-                    icon.set_paintable(util::texture_from_bytes(&bytes).as_ref());
+                let Ok(bytes) = async { backend.stickers().supported()?.sticker_image(&tray).await }.await else { return };
+                let picture = frames_of(tray, move || Some(bytes), 40).await;
+                if let (Some(icon), Some(frames)) = (icon.upgrade(), picture) {
+                    icon.set_paintable(frames.first().map(|(t, _)| t));
                 }
             }
         ));
@@ -649,5 +675,221 @@ fn store_row(ui: &Rc<Ui>, pack: &StickerPackInfo, popover: &glib::WeakRef<gtk::P
         }
     ));
     row.add_suffix(&button);
+    // What is in it, before it is added.
+    if ui.backend.stickers().is_some_and(|s| s.shares_packs()) {
+        row.set_activatable(true);
+        row.connect_activated(glib::clone!(
+            #[strong] ui,
+            #[strong(rename_to = id)] pack.id,
+            #[strong] popover,
+            move |_| {
+                if let Some(p) = popover.upgrade() {
+                    p.popdown();
+                }
+                show_pack(&ui, &id);
+            }
+        ));
+    }
     row
+}
+
+// --------------------------------------------------------- a pack to look at
+
+thread_local! {
+    /// For links in messages, which know nothing of the UI.
+    static LINKS: RefCell<std::rc::Weak<Ui>> = const { RefCell::new(std::rc::Weak::new()) };
+}
+
+/// Shows the pack that a link is about; `false`: it is about something else.
+pub fn open_link(link: &str) -> bool {
+    let Some(ui) = LINKS.with_borrow(|ui| ui.upgrade()) else { return false };
+    let Some(pack) = ui.backend.stickers().and_then(|s| s.pack_in_link(link)) else { return false };
+    show_pack(&ui, &pack);
+    true
+}
+
+/// Where the link of a pack is put in.
+fn link_entry(ui: &Rc<Ui>, popover: &gtk::Popover) -> gtk::Widget {
+    let entry = gtk::Entry::builder().placeholder_text(fl!("sticker-pack-link")).margin_start(6).margin_end(6).build();
+    entry.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("insert-link-symbolic"));
+    entry.update_property(&[gtk::accessible::Property::Label(&fl!("sticker-pack-link"))]);
+    entry.connect_activate(glib::clone!(
+        #[strong] ui,
+        #[weak] popover,
+        move |e| {
+            let link = e.text();
+            if link.trim().is_empty() {
+                return;
+            }
+            match ui.backend.stickers().and_then(|s| s.pack_in_link(&link)) {
+                Some(pack) => {
+                    popover.popdown();
+                    show_pack(&ui, &pack);
+                }
+                None => ui.toast(fl!("sticker-pack-link-wrong")),
+            }
+        }
+    ));
+    entry.upcast()
+}
+
+/// A pack in a dialog, with a button to add or remove it.
+pub fn show_pack(ui: &Rc<Ui>, id: &str) {
+    let spinner = adw::Spinner::builder().width_request(48).height_request(48).halign(gtk::Align::Center).valign(gtk::Align::Center).build();
+    let view = adw::ToolbarView::new();
+    let title = adw::WindowTitle::new(&fl!("sticker-pack"), "");
+    view.add_top_bar(&adw::HeaderBar::builder().title_widget(&title).build());
+    view.set_content(Some(&spinner));
+    let dialog = adw::Dialog::builder().title(fl!("sticker-pack")).content_width(480).content_height(560).child(&view).build();
+    dialog.present(Some(&ui.window));
+    let (weak, view, title) = (dialog.downgrade(), view.downgrade(), title.downgrade());
+    glib::spawn_future_local(glib::clone!(
+        #[strong] ui,
+        #[to_owned] id,
+        async move {
+            let pack = async { ui.backend.stickers().supported()?.look_at_pack(&id).await }.await;
+            let (Some(dialog), Some(view), Some(title)) = (weak.upgrade(), view.upgrade(), title.upgrade()) else { return };
+            let pack = match pack {
+                Ok(pack) => pack,
+                Err(e) => {
+                    log::warn!("a sticker pack: {}", e.detail());
+                    let page = adw::StatusPage::builder().icon_name("image-missing-symbolic").title(fl!("sticker-pack-gone")).description(e.message()).build();
+                    return view.set_content(Some(&page));
+                }
+            };
+            title.set_title(&pack.info.name);
+            title.set_subtitle(&pack.info.publisher);
+            view.set_content(Some(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&pack_grid(&ui, &pack.stickers)).build()));
+            let button = gtk::Button::builder().halign(gtk::Align::Center).margin_top(12).margin_bottom(12).build();
+            button.add_css_class("pill");
+            let installed = pack.info.installed;
+            button.set_label(&if installed { fl!("sticker-pack-remove") } else { fl!("sticker-pack-add") });
+            button.add_css_class(if installed { "destructive-action" } else { "suggested-action" });
+            button.connect_clicked(glib::clone!(
+                #[strong] ui,
+                #[weak] dialog,
+                move |b| {
+                    if installed {
+                        match ui.backend.stickers().supported().and_then(|s| s.uninstall_sticker_pack(&id)) {
+                            Ok(()) => ui.toast(fl!("sticker-pack-removed")),
+                            Err(e) => ui.error(&e),
+                        }
+                        dialog.close();
+                        return;
+                    }
+                    b.set_sensitive(false);
+                    b.set_child(Some(&adw::Spinner::new()));
+                    glib::spawn_future_local(glib::clone!(
+                        #[strong] ui,
+                        #[strong] id,
+                        #[weak] dialog,
+                        #[weak] b,
+                        async move {
+                            match async { ui.backend.stickers().supported()?.install_sticker_pack(&id).await }.await {
+                                Ok(()) => {
+                                    ui.toast(fl!("sticker-pack-added"));
+                                    dialog.close();
+                                }
+                                Err(e) => {
+                                    ui.error(&e);
+                                    b.set_label(&fl!("sticker-pack-add"));
+                                    b.set_sensitive(true);
+                                }
+                            }
+                        }
+                    ));
+                }
+            ));
+            view.add_bottom_bar(&button);
+        }
+    ));
+}
+
+/// The pictures of a pack that need not be installed. Each is fetched when it comes into
+/// view.
+fn pack_grid(ui: &Rc<Ui>, stickers: &[String]) -> gtk::FlowBox {
+    let grid = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .homogeneous(true)
+        .min_children_per_line(3)
+        .max_children_per_line(5)
+        .valign(gtk::Align::Start)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_bottom(12)
+        .build();
+    for id in stickers {
+        let (slot, pic) = sticker_slot(PANEL_SIZE);
+        set_loading(&pic, true);
+        let weak = pic.downgrade();
+        glib::spawn_future_local(glib::clone!(
+            #[strong(rename_to = backend)] ui.backend,
+            #[strong] id,
+            async move {
+                let picture = match async { backend.stickers().supported()?.sticker_image(&id).await }.await {
+                    Ok(bytes) => frames_of(id, move || Some(bytes), PANEL_SIZE).await,
+                    Err(e) => {
+                        log::debug!("a sticker of a pack: {}", e.detail());
+                        None
+                    }
+                };
+                match (weak.upgrade(), picture) {
+                    (Some(pic), Some(frames)) => play(&pic, frames),
+                    (Some(pic), None) => loading_failed(&pic),
+                    _ => {}
+                }
+            }
+        ));
+        grid.append(&slot);
+    }
+    grid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two frames, red and blue, as animated PNG.
+    fn apng() -> Vec<u8> {
+        let chunk = |kind: &[u8; 4], data: &[u8]| {
+            let mut crc = !0u32;
+            for b in kind.iter().chain(data) {
+                crc ^= u32::from(*b);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 { crc >> 1 ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            [&(data.len() as u32).to_be_bytes()[..], kind, data, &(!crc).to_be_bytes()].concat()
+        };
+        // One pixel, RGBA, stored without compression.
+        let pixel = |rgba: [u8; 4]| {
+            let raw = [&[0u8][..], &rgba].concat();
+            let (mut a, mut b) = (1u32, 0u32);
+            for v in &raw {
+                a = (a + u32::from(*v)) % 65521;
+                b = (b + a) % 65521;
+            }
+            [&[0x78, 0x01, 0x01, 5, 0, 0xFA, 0xFF][..], &raw, &(b << 16 | a).to_be_bytes()].concat()
+        };
+        let control = |n: u32| [&n.to_be_bytes()[..], &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 50, 0, 100, 0, 0]].concat();
+        [
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]),
+            chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]),
+            chunk(b"fcTL", &control(0)),
+            chunk(b"IDAT", &pixel([255, 0, 0, 255])),
+            chunk(b"fcTL", &control(1)),
+            chunk(b"fdAT", &[&2u32.to_be_bytes()[..], &pixel([0, 0, 255, 255])].concat()),
+            chunk(b"IEND", &[]),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn animated_pngs_have_all_their_frames() {
+        let frames = decode_blocking(&apng(), 72).unwrap();
+        let seen: Vec<(Vec<u8>, u32)> = frames.into_iter().map(|f| (f.rgba, f.delay_ms)).collect();
+        assert_eq!(seen, [(vec![255, 0, 0, 255], 500), (vec![0, 0, 255, 255], 500)]);
+        assert!(decode_blocking(b"nothing", 72).is_none());
+    }
 }

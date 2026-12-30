@@ -15,12 +15,13 @@ pub mod info;
 pub mod media;
 pub mod model;
 pub mod service;
+pub mod shared;
 pub mod sticker_file;
 pub mod store;
 pub mod theme;
 
-pub use actions::{CallControl, ChatAction, GroupAction, RemoteVideoFrame, VideoEndpoints};
+pub use actions::{CallControl, ChatAction, GroupAction, RemoteVideoFrame, VideoData, VideoEndpoints};
 pub use config::{AppearanceConfig, Config, Density, PrivacyConfig, Style};
 pub use error::{Error, Fault, Result};
-pub use event::{Event, HistoryEnd, PeerVideo};
+pub use event::{Event, HistoryEnd, CallPhase, PeerVideo};
 pub use model::*;

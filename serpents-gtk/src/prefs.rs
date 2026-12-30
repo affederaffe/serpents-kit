@@ -1,19 +1,21 @@
-//! Settings: the account's privacy (server-side), the app's own (local)
-//! and profile.
+//! Settings, the same pages in every app: general, privacy (what the app sends, kept
+//! here, and what the account shows, kept by the service), appearance, transcription,
+//! and the profile. What a backend cannot do is left out.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::glib;
 use serpents_core::backend::Supported;
-use serpents_core::{Config, PrivacyCategory, privacy_value_label};
+use serpents_core::{Config, PrivacyCategory, PrivacyConfig, privacy_value_label};
 
 use crate::Ui;
 use crate::i18n::fl;
 
 thread_local! {
     /// The open settings' "Your name" field, and the name it last showed.
-    static NAME_ROW: std::cell::RefCell<Option<(glib::WeakRef<adw::EntryRow>, String)>> = const { std::cell::RefCell::new(None) };
+    static NAME_ROW: RefCell<Option<(glib::WeakRef<adw::EntryRow>, String)>> = const { RefCell::new(None) };
 }
 
 /// Our profile name changed (on the phone, or set here): kept, and shown in
@@ -35,16 +37,15 @@ pub fn own_name_changed(ui: &Ui, name: &str) {
 }
 
 pub fn show(ui: &Rc<Ui>) {
-    show_page(ui, if ui.backend.privacy().is_some() { "privacy" } else { "app" });
+    show_page(ui, "general");
 }
 
 /// The settings, on the page named `page`.
 pub fn show_page(ui: &Rc<Ui>, page: &str) {
     let dialog = adw::PreferencesDialog::new();
-    if ui.backend.privacy().is_some() {
-        dialog.add(&privacy_page(ui));
-    }
-    dialog.add(&app_page(ui));
+    let config = Rc::new(RefCell::new(Config::default_for_user()));
+    dialog.add(&general_page(ui, &config));
+    dialog.add(&privacy_page(ui, &config));
     dialog.add(&crate::themes::settings_page(ui, &dialog));
     #[cfg(feature = "transcription")]
     dialog.add(&crate::transcribe::settings_page(ui));
@@ -55,14 +56,98 @@ pub fn show_page(ui: &Rc<Ui>, page: &str) {
     dialog.present(Some(&ui.window));
 }
 
-fn privacy_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
+/// A switch for one of the app's own settings, saved at once. `changed` is told of the
+/// new settings.
+fn switch(
+    ui: &Rc<Ui>,
+    config: &Rc<RefCell<Config>>,
+    (title, subtitle): (String, String),
+    get: impl Fn(&PrivacyConfig) -> bool,
+    set: impl Fn(&mut PrivacyConfig, bool) + 'static,
+    changed: impl Fn(&Rc<Ui>, &PrivacyConfig) + 'static,
+) -> adw::SwitchRow {
+    let row = adw::SwitchRow::builder().title(title).subtitle(subtitle).active(get(&config.borrow().privacy)).build();
+    row.connect_active_notify(glib::clone!(
+        #[strong] config,
+        #[strong] ui,
+        move |r| {
+            let mut c = config.borrow_mut();
+            set(&mut c.privacy, r.is_active());
+            changed(&ui, &c.privacy);
+            if let Err(e) = c.save_privacy() {
+                ui.fail(fl!("could-not-save"), e);
+            }
+        }
+    ));
+    row
+}
+
+fn general_page(ui: &Rc<Ui>, config: &Rc<RefCell<Config>>) -> adw::PreferencesPage {
+    let page = adw::PreferencesPage::builder().title(fl!("general")).icon_name("preferences-system-symbolic").name("general").build();
+    let notifications = adw::PreferencesGroup::builder().title(fl!("notifications")).build();
+    let configure = |ui: &Rc<Ui>, p: &PrivacyConfig| ui.notifier.configure(p);
+    let text = (fl!("show-notifications"), fl!("show-notifications-subtitle"));
+    notifications.add(&switch(ui, config, text, |p| p.notifications, |p, v| p.notifications = v, configure));
+    let text = (fl!("show-message-text"), fl!("show-message-text-subtitle"));
+    notifications.add(&switch(ui, config, text, |p| p.notification_text, |p, v| p.notification_text = v, configure));
+    page.add(&notifications);
+
+    let app = adw::PreferencesGroup::new();
+    let text = (fl!("run-in-background"), fl!("run-in-background-subtitle"));
+    app.add(&switch(ui, config, text, |p| p.background, |p, v| p.background = v, |ui, p| {
+        if p.background && !ui.background.get() {
+            glib::spawn_future_local(ask_for_background(ui.clone()));
+        }
+        ui.background.set(p.background);
+    }));
+    if ui.backend.chooses_history() {
+        let text = (fl!("load-history"), fl!("load-history-subtitle"));
+        app.add(&switch(ui, config, text, |p| p.history_sync, |p, v| p.history_sync = v, |_, _| {}));
+    }
+    page.add(&app);
+    page
+}
+
+fn privacy_page(ui: &Rc<Ui>, config: &Rc<RefCell<Config>>) -> adw::PreferencesPage {
     let page = adw::PreferencesPage::builder().title(fl!("privacy")).icon_name("security-high-symbolic").name("privacy").build();
+    page.add(&sent_group(ui, config));
+    if ui.backend.privacy().is_some() {
+        page.add(&account_group(ui));
+        page.add(&timer_group(ui));
+    }
+    page.add(&blocked_group(ui));
+    page
+}
+
+/// What the app tells others, or its service, by itself.
+fn sent_group(ui: &Rc<Ui>, config: &Rc<RefCell<Config>>) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder()
+        .title(fl!("what-app-sends", app = crate::app_name()))
+        .description(fl!("what-app-sends-description", app = crate::app_name()))
+        .build();
+    if ui.backend.has_presence() {
+        let text = (fl!("show-online"), fl!("show-online-subtitle", app = crate::app_name()));
+        group.add(&switch(ui, config, text, |p| p.announce_online, |p, v| p.announce_online = v, |_, _| {}));
+    }
+    let text = (fl!("send-read-receipts"), fl!("send-read-receipts-subtitle"));
+    group.add(&switch(ui, config, text, |p| p.send_read_receipts, |p, v| p.send_read_receipts = v, |_, _| {}));
+    let text = (fl!("send-typing"), fl!("send-typing-subtitle"));
+    group.add(&switch(ui, config, text, |p| p.send_typing, |p, v| p.send_typing = v, |_, _| {}));
+    for crate::Switch { key, default, title, subtitle } in (crate::app().switches)() {
+        let set = move |p: &mut PrivacyConfig, v| {
+            p.extra.insert(key.into(), v);
+        };
+        group.add(&switch(ui, config, (title, subtitle), move |p| p.extra(key, default), set, |_, _| {}));
+    }
+    group
+}
+
+/// What the service lets others see, on all devices.
+fn account_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
     let who = adw::PreferencesGroup::builder()
         .title(fl!("who-can-see-my-info"))
         .description(fl!("who-can-see-my-info-description", service = crate::service_name()))
         .build();
-    page.add(&who);
-
     let mut rows = Vec::new();
     for cat in PrivacyCategory::ALL {
         let labels: Vec<String> = cat.values().iter().map(|v| privacy_value_label(v)).collect();
@@ -99,6 +184,26 @@ fn privacy_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
         }
     ));
 
+    let previews = adw::SwitchRow::builder()
+        .title(fl!("disable-link-previews"))
+        .subtitle(fl!("disable-link-previews-subtitle", app = crate::app_name()))
+        .build();
+    previews.connect_active_notify(glib::clone!(
+        #[strong] ui,
+        move |r| {
+            let v = r.is_active();
+            ui.spawn(glib::clone!(
+                #[strong(rename_to = backend)] ui.backend,
+                async move { backend.privacy().supported()?.set_link_previews_disabled(v).await }
+            ), |_, _| {});
+        }
+    ));
+    who.add(&previews);
+    who
+}
+
+/// After which time messages in new chats disappear.
+fn timer_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
     let disappearing = adw::PreferencesGroup::builder().title(fl!("disappearing-messages")).build();
     let timers = [(fl!("timer-off"), 0u32), (fl!("timer-24-hours"), 86_400), (fl!("timer-7-days"), 604_800), (fl!("timer-90-days"), 7_776_000)];
     let timer_row = adw::ComboRow::builder()
@@ -117,10 +222,7 @@ fn privacy_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
         }
     ));
     disappearing.add(&timer_row);
-    page.add(&disappearing);
-
-    page.add(&blocked_group(ui));
-    page
+    disappearing
 }
 
 /// The people blocked, to let them write again.
@@ -162,100 +264,6 @@ fn blocked_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
         }
     ));
     blocked
-}
-
-fn app_page(ui: &Rc<Ui>) -> adw::PreferencesPage {
-    let page = adw::PreferencesPage::builder().title(fl!("app-privacy", app = crate::app_name())).icon_name("channel-secure-symbolic").name("app").build();
-    let config = Config::default_for_user();
-    let switches = adw::PreferencesGroup::builder()
-        .title(fl!("what-app-sends", app = crate::app_name()))
-        .description(fl!("what-app-sends-description", app = crate::app_name()))
-        .build();
-
-    type Getter = Box<dyn Fn(&serpents_core::PrivacyConfig) -> bool>;
-    type Setter = Box<dyn Fn(&mut serpents_core::PrivacyConfig, bool)>;
-    let mut items: Vec<(String, String, Getter, Setter)> = vec![];
-    if ui.backend.has_presence() {
-        items.push((fl!("show-online"), fl!("show-online-subtitle", app = crate::app_name()), Box::new(|p| p.announce_online), Box::new(|p, v| p.announce_online = v)));
-    }
-    items.extend::<[(String, String, Getter, Setter); 2]>([
-        (fl!("send-read-receipts"), fl!("send-read-receipts-subtitle"), Box::new(|p| p.send_read_receipts), Box::new(|p, v| p.send_read_receipts = v)),
-        (fl!("send-typing"), fl!("send-typing-subtitle"), Box::new(|p| p.send_typing), Box::new(|p, v| p.send_typing = v)),
-    ]);
-    for crate::Switch { key, default, title, subtitle } in (crate::app().switches)() {
-        items.push((title, subtitle, Box::new(move |p| p.extra(key, default)), Box::new(move |p, v| {
-            p.extra.insert(key.into(), v);
-        })));
-    }
-    if ui.backend.chooses_history() {
-        items.push((fl!("load-history"), fl!("load-history-subtitle"), Box::new(|p| p.history_sync), Box::new(|p, v| p.history_sync = v)));
-    }
-    let config = Rc::new(std::cell::RefCell::new(config));
-    for (title, subtitle, get, set) in items {
-        let row = adw::SwitchRow::builder().title(title).subtitle(subtitle).active(get(&config.borrow().privacy)).build();
-        row.connect_active_notify(glib::clone!(
-            #[strong] config,
-            #[strong] ui,
-            move |r| {
-                let mut c = config.borrow_mut();
-                set(&mut c.privacy, r.is_active());
-                if let Err(e) = c.save_privacy() {
-                    ui.fail(fl!("could-not-save"), e);
-                }
-            }
-        ));
-        switches.add(&row);
-    }
-    let notifications = adw::PreferencesGroup::builder().title(fl!("notifications")).build();
-    let items: [(String, String, Getter, Setter); 3] = [
-        (fl!("show-notifications"), fl!("show-notifications-subtitle"), Box::new(|p| p.notifications), Box::new(|p, v| p.notifications = v)),
-        (fl!("show-message-text"), fl!("show-message-text-subtitle"), Box::new(|p| p.notification_text), Box::new(|p, v| p.notification_text = v)),
-        (fl!("run-in-background"), fl!("run-in-background-subtitle"), Box::new(|p| p.background), Box::new(|p, v| p.background = v)),
-    ];
-    for (title, subtitle, get, set) in items {
-        let row = adw::SwitchRow::builder().title(title).subtitle(subtitle).active(get(&config.borrow().privacy)).build();
-        row.connect_active_notify(glib::clone!(
-            #[strong] config,
-            #[strong] ui,
-            move |r| {
-                let mut c = config.borrow_mut();
-                set(&mut c.privacy, r.is_active());
-                ui.notifier.configure(&c.privacy);
-                if c.privacy.background && !ui.background.get() {
-                    glib::spawn_future_local(ask_for_background(ui.clone()));
-                }
-                ui.background.set(c.privacy.background);
-                if let Err(e) = c.save_privacy() {
-                    ui.fail(fl!("could-not-save"), e);
-                }
-            }
-        ));
-        notifications.add(&row);
-    }
-    let previews = adw::SwitchRow::builder()
-        .title(fl!("disable-link-previews"))
-        .subtitle(fl!("disable-link-previews-subtitle", app = crate::app_name()))
-        .build();
-    previews.connect_active_notify(glib::clone!(
-        #[strong] ui,
-        move |r| {
-            let v = r.is_active();
-            ui.spawn(glib::clone!(
-                #[strong(rename_to = backend)] ui.backend,
-                async move { backend.privacy().supported()?.set_link_previews_disabled(v).await }
-            ), |_, _| {});
-        }
-    ));
-    if ui.backend.privacy().is_some() {
-        switches.add(&previews);
-    }
-    page.add(&notifications);
-    page.add(&switches);
-    if ui.backend.privacy().is_none() {
-        page.add(&blocked_group(ui));
-    }
-
-    page
 }
 
 fn profile_page(ui: &Rc<Ui>) -> adw::PreferencesPage {

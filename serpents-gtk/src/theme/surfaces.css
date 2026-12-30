@@ -1,0 +1,27 @@
+/* A theme with a secondary colour: it tints every background libadwaita draws, which are
+   these, or mixed from them. (`@…`: libadwaita's own, in the light or the dark style.) */
+
+:root {
+  --window-bg-color: color-mix(in srgb, var(--theme-secondary) 8%, @window_bg_color);
+  --view-bg-color: color-mix(in srgb, var(--theme-secondary) 8%, @view_bg_color);
+  --headerbar-bg-color: color-mix(in srgb, var(--theme-secondary) 10%, @headerbar_bg_color);
+  /* Of windows not in front. */
+  --headerbar-backdrop-color: color-mix(in srgb, var(--theme-secondary) 8%, @headerbar_backdrop_color);
+  --sidebar-bg-color: color-mix(in srgb, var(--theme-secondary) 14%, @sidebar_bg_color);
+  --sidebar-backdrop-color: color-mix(in srgb, var(--theme-secondary) 12%, @sidebar_backdrop_color);
+  --secondary-sidebar-bg-color: color-mix(in srgb, var(--theme-secondary) 10%, @secondary_sidebar_bg_color);
+  --secondary-sidebar-backdrop-color: color-mix(in srgb, var(--theme-secondary) 8%, @secondary_sidebar_backdrop_color);
+  /* Boxed lists: the rows of the settings and other dialogs. */
+  --card-bg-color: color-mix(in srgb, var(--theme-secondary) 8%, @card_bg_color);
+  --dialog-bg-color: color-mix(in srgb, var(--theme-secondary) 8%, @dialog_bg_color);
+  --popover-bg-color: color-mix(in srgb, var(--theme-secondary) 8%, @popover_bg_color);
+  --thumbnail-bg-color: color-mix(in srgb, var(--theme-secondary) 8%, @thumbnail_bg_color);
+  /* These two have no name in libadwaita. */
+  --overview-bg-color: color-mix(in srgb, var(--theme-secondary) 10%, #f3f3f5);
+  /* The selected button of a toggle group (the chat filters). */
+  --active-toggle-bg-color: color-mix(in srgb, var(--theme-secondary) 12%, #ffffff);
+
+  --others-message: color-mix(in srgb, var(--theme-secondary) 14%, var(--view-bg-color));
+  --others-message-text: color(from var(--others-message) var(--readable));
+  --chat-background: color-mix(in srgb, var(--theme-secondary) 10%, var(--window-bg-color));
+}

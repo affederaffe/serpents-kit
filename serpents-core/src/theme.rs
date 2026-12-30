@@ -7,6 +7,9 @@
 //! name = "Ocean"
 //! # Icons in different colours, and each person's name and messages.
 //! colored_icons = false
+//! # Links in the colour of GNOME's palette that is seen best where they are, instead
+//! # of the primary colour.
+//! contrast_links = false
 //!
 //! [colors]
 //! # Buttons, links, ticks and your own messages.
@@ -59,6 +62,11 @@ impl Color {
         Self { r, g, b, a: 255 }
     }
 
+    /// From 0xRRGGBB; what is above that does not count.
+    pub const fn from_u32(c: u32) -> Self {
+        Self::rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+    }
+
     /// Reads `#rgb`, `#rrggbb` or `#rrggbbaa`.
     pub fn parse(text: &str) -> Option<Self> {
         let hex = text.trim().strip_prefix('#')?;
@@ -86,10 +94,25 @@ impl Color {
         0.2126 * channel(self.r) + 0.7152 * channel(self.g) + 0.0722 * channel(self.b)
     }
 
+    /// How well text in this colour is seen on `background`, as people perceive it (APCA,
+    /// without its sign): 0 not at all, 1.06 black on white.
+    pub fn contrast_on(self, background: Self) -> f64 {
+        // Nearly black is hardly told from black.
+        let seen = |c: Self| {
+            let y = c.luminance();
+            if y < 0.022 { y + (0.022 - y).powf(1.414) } else { y }
+        };
+        let (text, below) = (seen(self), seen(background));
+        let apart = if below > text { below.powf(0.56) - text.powf(0.57) } else { text.powf(0.62) - below.powf(0.65) };
+        (1.14 * apart - 0.027).max(0.0)
+    }
+
     /// Black or white, whichever reads better on this colour.
     pub fn readable_text(self) -> Self {
-        // Where black and white have the same contrast.
-        if self.luminance() > 0.179 { Self::rgb(0, 0, 0) } else { Self::rgb(255, 255, 255) }
+        // Where both have the same contrast by `contrast_on`; the style files say the same.
+        // WCAG's older measure (0.179) has black on medium blues and reds, where white is
+        // easier to read.
+        if self.luminance() > 0.342 { Self::rgb(0, 0, 0) } else { Self::rgb(255, 255, 255) }
     }
 }
 
@@ -184,6 +207,10 @@ pub struct Theme {
     /// Icons in different colours, and each person's name and messages.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub colored_icons: bool,
+    /// Links in the colour of GNOME's palette that is seen best where they are; else
+    /// they have the primary colour.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub contrast_links: bool,
     #[serde(skip_serializing_if = "Colors::is_empty")]
     pub colors: Colors,
     /// Used instead of `colors`, key by key, with the dark style.
@@ -208,7 +235,7 @@ impl Theme {
 
     pub fn to_toml(&self) -> String {
         let body = toml::to_string_pretty(self).unwrap_or_default();
-        format!("# A {} theme: colours are #rrggbb; every key is in the README (Themes).\n{body}", crate::service::get().app())
+        format!("# A theme for apps with serpents-kit: colours are #rrggbb; every key is in its README (Themes).\n{body}")
     }
 }
 
@@ -224,23 +251,24 @@ pub struct ThemeEntry {
 }
 
 /// The colourful one: coloured icons, names and messages, with the system's backgrounds
-/// and accent colour.
+/// and accent colour. Our own messages have that colour then, so links need another.
 fn vivid() -> ThemeEntry {
     ThemeEntry {
         id: "builtin:vivid".into(),
-        theme: Theme { name: "Vivid".into(), colored_icons: true, ..Theme::default() },
+        theme: Theme { name: "Vivid".into(), colored_icons: true, contrast_links: true, ..Theme::default() },
         image: None,
         builtin: true,
     }
 }
 
-/// Themes that come with the app (colours only).
+/// Themes that come with the app. Those with an accent colour of their own leave the
+/// system's backgrounds as they are.
 pub fn builtin() -> Vec<ThemeEntry> {
-    let theme = |id: &str, name: &str, primary: Color, secondary: Color| ThemeEntry {
+    let theme = |id: &str, name: &str, primary: u32| ThemeEntry {
         id: format!("builtin:{id}"),
         theme: Theme {
             name: name.into(),
-            colors: Colors { primary: Some(primary), secondary: Some(secondary), ..Colors::default() },
+            colors: Colors { primary: Some(Color::from_u32(primary)), ..Colors::default() },
             ..Theme::default()
         },
         image: None,
@@ -248,22 +276,22 @@ pub fn builtin() -> Vec<ThemeEntry> {
     };
     vec![
         vivid(),
-        theme("teal", "Teal", Color::rgb(0x00, 0x8a, 0x6e), Color::rgb(0x8f, 0xd6, 0xb8)),
-        theme("ocean", "Ocean", Color::rgb(0x1c, 0x71, 0xd8), Color::rgb(0x62, 0xa0, 0xea)),
-        theme("grape", "Grape", Color::rgb(0x81, 0x3d, 0x9c), Color::rgb(0xdc, 0x8a, 0xdd)),
-        theme("sunset", "Sunset", Color::rgb(0xc6, 0x46, 0x00), Color::rgb(0xf8, 0xe4, 0x5c)),
+        theme("teal", "Teal", 0x008a6e),
+        theme("ocean", "Ocean", 0x1c71d8),
+        theme("grape", "Grape", 0x813d9c),
+        theme("sunset", "Sunset", 0xc64600),
     ]
 }
 
-/// The theme files in `<data dir>/themes`.
+/// The theme files in `<folder>/themes`.
 #[derive(Debug, Clone)]
 pub struct ThemeStore {
     dir: PathBuf,
 }
 
 impl ThemeStore {
-    pub fn new(data_dir: &Path) -> Self {
-        Self { dir: data_dir.join("themes") }
+    pub fn new(folder: &Path) -> Self {
+        Self { dir: folder.join("themes") }
     }
 
     pub fn dir(&self) -> &Path {
@@ -473,6 +501,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn text_is_what_is_seen_better() {
+        let (black, white) = (Color::rgb(0, 0, 0), Color::rgb(255, 255, 255));
+        // The values that APCA gives.
+        assert!((black.contrast_on(white) - 1.06).abs() < 0.01 && (white.contrast_on(black) - 1.08).abs() < 0.01);
+        assert_eq!(white.contrast_on(white), 0.0);
+        for grey in (0..=255).map(|g| Color::rgb(g, g, g)) {
+            let better = if black.contrast_on(grey) > white.contrast_on(grey) { black } else { white };
+            assert_eq!(grey.readable_text(), better, "{grey}");
+        }
+        assert_eq!(Color::from_u32(0x3584e4).readable_text(), white);
+        assert_eq!(Color::from_u32(0xf6d32d).readable_text(), black);
+    }
+
+    #[test]
     fn coloured_icons_are_kept_in_files() {
         let vivid = builtin().into_iter().find(|e| e.id == "builtin:vivid").unwrap().theme;
         assert_eq!(Theme::from_toml(&vivid.to_toml()).unwrap(), vivid);
@@ -480,6 +522,9 @@ mod tests {
         // Off unless said so, and then not in the file.
         let plain = Theme::from_toml("name = 'x'").unwrap();
         assert!(!plain.colored_icons && !plain.to_toml().contains("colored_icons"));
+        // Links are a choice of their own.
+        assert!(vivid.contrast_links && !plain.contrast_links && !plain.to_toml().contains("links"));
+        assert!(!Theme::from_toml("colored_icons = true").unwrap().contrast_links);
     }
 
     #[test]

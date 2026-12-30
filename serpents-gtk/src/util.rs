@@ -308,17 +308,15 @@ fn draw_ticks(cr: &gtk::cairo::Context, color: gtk::gdk::RGBA, width: i32, heigh
 pub const SPOILER: &str = "spoiler:";
 
 /// Pango markup for message text in its styles, with every web address (with or
-/// without `https://`) and e-mail address made clickable, and how long the text
-/// is that a label shows from it: exactly `text`, but hidden parts unreadable
-/// (and a link to [`SPOILER`]) unless `revealed`.
-pub fn message_markup(text: &str, styles: &[StyledRange], revealed: bool) -> (String, usize) {
+/// without `https://`) and e-mail address made clickable. A label shows exactly `text`
+/// from it, but hidden parts unreadable (and a link to [`SPOILER`]) unless `revealed`.
+pub fn message_markup(text: &str, styles: &[StyledRange], revealed: bool) -> String {
     let mut finder = linkify::LinkFinder::new();
     finder.url_must_have_scheme(false);
     // Ranges from elsewhere: none that ends within a letter.
     let good = |s: &&StyledRange| s.start < s.end && text.is_char_boundary(s.start) && text.is_char_boundary(s.end);
     let styles: Vec<&StyledRange> = styles.iter().filter(good).collect();
     let mut out = String::with_capacity(text.len() + 16);
-    let mut shown = 0;
     for span in finder.spans(text) {
         let href = match span.kind() {
             Some(linkify::LinkKind::Url) if span.as_str().contains("://") => Some(span.as_str().to_string()),
@@ -336,7 +334,6 @@ pub fn message_markup(text: &str, styles: &[StyledRange], revealed: bool) -> (St
             let has = |style| styles.iter().any(|s| s.style == style && s.start <= start && end <= s.end);
             let hidden = has(TextStyle::Spoiler) && !revealed;
             let t = if hidden { serpents_core::without_spoilers(&text[start..end], &[StyledRange { start: 0, end: end - start, style: TextStyle::Spoiler }]) } else { text[start..end].to_string() };
-            shown += t.len();
             let mut t = glib::markup_escape_text(&t).to_string();
             for (style, tag) in [(TextStyle::Bold, "b"), (TextStyle::Italic, "i"), (TextStyle::Strikethrough, "s"), (TextStyle::Monospace, "tt")] {
                 if has(style) {
@@ -351,7 +348,7 @@ pub fn message_markup(text: &str, styles: &[StyledRange], revealed: bool) -> (St
             };
         }
     }
-    (out, shown)
+    out
 }
 
 /// `child` at `width` × `height`, or less wide in a narrow window. A `GtkPicture`
@@ -367,15 +364,13 @@ mod tests {
     use serpents_core::{StyledRange, TextStyle};
 
     fn linkify(text: &str) -> String {
-        let (markup, shown) = message_markup(text, &[], false);
-        assert_eq!(shown, text.len());
-        markup
+        message_markup(text, &[], false)
     }
 
     #[test]
     fn styles_and_hidden_text() {
         let range = |start, end, style| StyledRange { start, end, style };
-        let styled = |t, s: &[StyledRange]| message_markup(t, s, false).0;
+        let styled = |t, s: &[StyledRange]| message_markup(t, s, false);
         // Overlapping, and around a link.
         assert_eq!(
             styled("a <b> c", &[range(0, 5, TextStyle::Bold), range(2, 7, TextStyle::Italic)]),
@@ -383,10 +378,9 @@ mod tests {
         );
         assert_eq!(styled("at x.org", &[range(3, 4, TextStyle::Monospace)]), "at <a href=\"https://x.org\"><tt>x</tt></a><a href=\"https://x.org\">.org</a>");
         let hidden = [range(3, 11, TextStyle::Spoiler)];
-        let (markup, shown) = message_markup("By é x.org!", &hidden, false);
+        let markup = message_markup("By é x.org!", &hidden, false);
         assert_eq!(markup, "By <a href=\"spoiler:\">▒ </a><a href=\"spoiler:\">▒▒▒▒▒</a>!");
-        assert_eq!(shown, "By ▒ ▒▒▒▒▒!".len());
-        assert!(message_markup("By é x.org!", &hidden, true).0.contains("https://x.org"));
+        assert!(message_markup("By é x.org!", &hidden, true).contains("https://x.org"));
         // In the middle of a letter, or beyond the end.
         assert_eq!(styled("é", &[range(0, 1, TextStyle::Bold), range(0, 9, TextStyle::Bold)]), "é");
     }

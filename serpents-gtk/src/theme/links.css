@@ -1,0 +1,42 @@
+/* A theme with links in the colour seen best where they are: in windows, and on every kind
+   of message. themes.rs picks the colours, from GNOME's palette, by the same measure as
+   --readable. */
+
+link,
+link:visited,
+link:active {
+  color: var(--link);
+}
+link:hover {
+  color: color-mix(in srgb, var(--link) 85%, currentColor);
+}
+:root {
+  --link: var(--link-window);
+}
+.bubble.outgoing:not(.sticker) {
+  --link: var(--link-own);
+}
+.bubble:not(.outgoing):not(.sticker) {
+  --link: var(--link-others);
+}
+.bubble.sender-0:not(.outgoing):not(.sticker) {
+  --link: var(--link-person-0, var(--link-others));
+}
+.bubble.sender-1:not(.outgoing):not(.sticker) {
+  --link: var(--link-person-1, var(--link-others));
+}
+.bubble.sender-2:not(.outgoing):not(.sticker) {
+  --link: var(--link-person-2, var(--link-others));
+}
+.bubble.sender-3:not(.outgoing):not(.sticker) {
+  --link: var(--link-person-3, var(--link-others));
+}
+.bubble.sender-4:not(.outgoing):not(.sticker) {
+  --link: var(--link-person-4, var(--link-others));
+}
+.bubble.sender-5:not(.outgoing):not(.sticker) {
+  --link: var(--link-person-5, var(--link-others));
+}
+.bubble.sender-6:not(.outgoing):not(.sticker) {
+  --link: var(--link-person-6, var(--link-others));
+}

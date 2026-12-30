@@ -77,6 +77,7 @@ impl Tray {
         {
             here.retain(|(p, _)| p != path);
         }
+        crate::drop::discard(path);
         self.draw();
     }
 

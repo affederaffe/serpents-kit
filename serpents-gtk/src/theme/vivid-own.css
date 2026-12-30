@@ -1,0 +1,22 @@
+/* A colourful theme that says nothing about our own messages: they have the accent colour,
+   stronger, and what is in the accent colour elsewhere has the colour of their text. */
+
+:root {
+  --own-message: oklch(from var(--accent-bg-color) min(l, 0.54) calc(c * 1.25) h);
+}
+.bubble.outgoing:not(.sticker) {
+  --accent-color: var(--own-message-text);
+  --accent-bg-color: var(--own-message-text);
+  --accent-fg-color: color(from var(--own-message-text) var(--readable));
+  --dim-opacity: 80%;
+}
+.bubble.outgoing:not(.sticker) label.quote-sender,
+.bubble.outgoing:not(.sticker) .ticks.failed {
+  color: var(--own-message-text);
+}
+.bubble.outgoing:not(.sticker) .ticks {
+  opacity: 0.9;
+}
+.bubble.outgoing.replying {
+  outline-color: var(--own-message);
+}

@@ -1,0 +1,17 @@
+/* After vivid.css, in the dark style. */
+
+:root {
+  --tint-blue: #6cb0ff;
+  --tint-green: #4be07f;
+  --tint-yellow: #ffd23d;
+  --tint-orange: #ffa04d;
+  --tint-red: #ff7285;
+  --tint-pink: #ff7ccb;
+  --tint-teal: #45dcec;
+  --name-lightness: l;
+}
+
+/* With vivid-people.css. */
+:root {
+  --person-share: 12%;
+}

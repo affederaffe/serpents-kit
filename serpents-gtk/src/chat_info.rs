@@ -122,7 +122,7 @@ fn frame(ui: &Rc<Ui>, jid: &str, name: &str, subtitle: &str) -> (adw::Dialog, ad
         calls.append(&b);
     }
     for (icon, label, video) in [("call-start-symbolic", fl!("call-voice"), false), ("camera-video-symbolic", fl!("call-video"), true)] {
-        if ui.backend.calls().is_none() || crate::util::is_me(ui, jid) {
+        if !dialogs::can_call(ui, jid) {
             break;
         }
         let content = adw::ButtonContent::builder().icon_name(icon).label(&label).build();

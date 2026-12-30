@@ -428,6 +428,8 @@ pub enum Summary {
     Unsupported(String),
     /// View-once media, by kind (see [`Content::view_once_kind`]).
     ViewOnce(String),
+    /// Someone's status (story) that is over, or was never here.
+    Story,
     /// A call; missed ones say so.
     Call { video: bool, result: CallResult },
     /// A system message, with the names it needs (address, (name, is us)),
@@ -457,6 +459,7 @@ impl Summary {
             Summary::Notice(n) => n.text(),
             Summary::GroupInvite(name) => fl!("group-invitation", name = name.as_str()),
             Summary::Unsupported(_) => fl!("preview-unsupported"),
+            Summary::Story => fl!("preview-story", stories = crate::service::stories()),
             Summary::ViewOnce(kind) => fl!("preview-view-once", kind = kind.as_str()),
             Summary::Call { video, result } => {
                 let kind = if *video { "video" } else { "voice" };

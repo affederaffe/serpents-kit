@@ -90,6 +90,10 @@ impl Composer {
         Self { root, view }
     }
 
+    pub fn view(&self) -> &gtk::TextView {
+        &self.view
+    }
+
     pub fn text(&self) -> String {
         let b = self.view.buffer();
         b.text(&b.start_iter(), &b.end_iter(), false).to_string()

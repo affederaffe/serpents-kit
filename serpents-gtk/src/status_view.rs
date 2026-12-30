@@ -11,9 +11,10 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::{gdk, glib};
 use serpents_core::backend::Supported;
-use serpents_core::{ChatMessage, Content};
+use serpents_core::{ChatKind, ChatMessage, Content, MessageStatus};
 
 use crate::i18n::fl;
+use crate::look::{self, LookView};
 use crate::player::Player;
 use crate::{Ui, dialogs, lightbox, util};
 
@@ -58,12 +59,23 @@ struct Viewer {
     bar: gtk::DrawingArea,
     pic: gtk::Picture,
     text: gtk::Label,
+    /// Behind a text whose author chose colours.
+    backdrop: LookView,
     spinner: adw::Spinner,
     caption: gtk::Label,
     prev: gtk::Button,
     next: gtk::Button,
     pause: gtk::Button,
     external: gtk::Button,
+    /// Who saw it, for ours.
+    views: gtk::Button,
+    /// Where one answers, for others'.
+    reply: gtk::Entry,
+}
+
+/// Whether the user has not seen this one yet.
+pub fn is_new(m: &ChatMessage) -> bool {
+    !m.key.from_me && m.status < MessageStatus::Read
 }
 
 /// How long to show something with this text in it.
@@ -101,6 +113,8 @@ pub fn open(ui: &Rc<Ui>, who: &str) {
     let body = gtk::Overlay::new();
     body.add_css_class("lightbox-body");
     body.set_child(Some(&pic));
+    let backdrop = LookView::new();
+    body.add_overlay(&backdrop);
     let text = gtk::Label::new(None);
     text.add_css_class("status-text");
     text.set_wrap(true);
@@ -124,8 +138,8 @@ pub fn open(ui: &Rc<Ui>, who: &str) {
         body.add_overlay(&b);
         b
     };
-    let prev = nav("go-previous-symbolic", &fl!("previous-status"), gtk::Align::Start);
-    let next = nav("go-next-symbolic", &fl!("next-status"), gtk::Align::End);
+    let prev = nav("go-previous-symbolic", &fl!("previous-status", stories = serpents_core::service::stories()), gtk::Align::Start);
+    let next = nav("go-next-symbolic", &fl!("next-status", stories = serpents_core::service::stories()), gtk::Align::End);
     let spinner = adw::Spinner::new();
     spinner.set_size_request(48, 48);
     spinner.set_halign(gtk::Align::Center);
@@ -143,10 +157,22 @@ pub fn open(ui: &Rc<Ui>, who: &str) {
     bar.set_content_height(BAR as i32);
     bar.set_hexpand(true);
 
+    let reply = gtk::Entry::new();
+    reply.add_css_class("status-reply");
+    reply.set_max_width_chars(50);
+    reply.set_halign(gtk::Align::Center);
+    reply.set_input_hints(gtk::InputHints::EMOJI);
+    reply.set_show_emoji_icon(true);
+    let views = gtk::Button::new();
+    views.add_css_class("flat");
+    views.set_valign(gtk::Align::Center);
+
+    // From the first one that is new; if none is, from the start.
+    let first = person.updates.iter().position(is_new).unwrap_or(0);
     let v = Rc::new(Viewer {
         ui: ui.clone(),
         items: person.updates,
-        index: Cell::new(0),
+        index: Cell::new(first),
         running: RefCell::new(Running::Loading),
         leaving: RefCell::default(),
         paused: Cell::new(false),
@@ -159,23 +185,32 @@ pub fn open(ui: &Rc<Ui>, who: &str) {
         bar,
         pic,
         text,
+        backdrop,
         spinner,
         caption,
         prev,
         next,
         pause: lightbox::action("media-playback-pause-symbolic", &fl!("pause")),
         external: lightbox::action("document-open-symbolic", &fl!("open-with-other-app")),
+        views,
+        reply,
     });
     let mut actions: Vec<gtk::Widget> = vec![v.pause.clone().upcast(), v.external.clone().upcast()];
     if person.from_me {
+        actions.insert(0, v.views.clone().upcast());
+        v.views.connect_clicked(weakly(&v, |v| {
+            v.set_paused(true);
+            dialogs::message_info(&v.ui, &v.items[v.index.get()]);
+        }));
         let delete = lightbox::action("user-trash-symbolic", &fl!("delete-for-everyone"));
         delete.connect_clicked(weakly(&v, |v| v.delete()));
         actions.push(delete.upcast());
     }
-    let title = if person.from_me { fl!("my-status") } else { ui.backend.store().display_name(who) };
+    let title = if person.from_me { fl!("my-status", stories = serpents_core::service::stories()) } else { ui.backend.store().display_name(who) };
     let page = lightbox::frame(ui, &title, "", &actions, body.upcast_ref(), Some(v.caption.upcast_ref()));
     if let Some(page) = page.downcast_ref::<gtk::Box>() {
         page.prepend(&v.bar);
+        page.append(&v.reply);
     }
     v.page.set(Some(&page));
 
@@ -188,6 +223,17 @@ pub fn open(ui: &Rc<Ui>, who: &str) {
             util::open_file(&v.ui, path);
         }
     }));
+    v.reply.connect_activate(glib::clone!(
+        #[weak] v,
+        move |_| v.answer()
+    ));
+    // Time to write.
+    let writing = gtk::EventControllerFocus::new();
+    writing.connect_enter(glib::clone!(
+        #[weak] v,
+        move |_| v.set_paused(true)
+    ));
+    v.reply.add_controller(writing);
     let click = gtk::GestureClick::new();
     click.connect_released(glib::clone!(
         #[weak] v,
@@ -215,6 +261,9 @@ pub fn open(ui: &Rc<Ui>, who: &str) {
     // The key handler holds the only lasting reference: the lightbox drops it
     // on closing, and a playing video with it.
     ui.lightbox.show(&page, move |key| {
+        if v.reply.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN) {
+            return false;
+        }
         match key {
             gdk::Key::Left | gdk::Key::KP_Left => v.back(),
             gdk::Key::Right | gdk::Key::KP_Right => v.advance(),
@@ -307,6 +356,8 @@ impl Viewer {
             let written = m.preview().trim().to_string();
             self.pic.set_paintable(None::<&gdk::Paintable>);
             self.describe(&written);
+            self.color();
+            self.seen();
             self.running.replace(Running::Timed { shown: Duration::ZERO, total: reading_time(&written) });
             self.fetch_next();
             return;
@@ -357,10 +408,15 @@ impl Viewer {
         let m = &self.items[self.index.get()];
         if let Some(page) = self.page.upgrade() {
             let (time, number) = (util::format_time(m.timestamp), self.index.get() + 1);
-            let subtitle = match self.items.len() {
+            let mut subtitle = match self.items.len() {
                 1 => time,
                 total => fl!("photo-position", time = time.as_str(), index = number, total = total),
             };
+            // A group's: by whom.
+            let group = m.key.sender.as_deref().is_some_and(|s| self.ui.backend.store().kind_of(s) == ChatKind::Group);
+            if group && !m.sender_name.is_empty() {
+                subtitle = format!("{} · {subtitle}", m.sender_name);
+            }
             lightbox::set_subtitle(&page, &subtitle);
         }
         self.prev.set_visible(self.index.get() > 0);
@@ -372,7 +428,82 @@ impl Viewer {
         self.text.set_label(written);
         self.text.set_visible(!written.is_empty());
         self.spinner.set_visible(false);
+        self.backdrop.show(None);
+        self.text.set_attributes(None);
         self.leaving.take();
+        if m.key.from_me {
+            self.views.set_visible(self.ui.backend.stories().is_some_and(|s| s.knows_viewers()));
+            self.views.set_label(&fl!("status-viewers", count = dialogs::viewers(&self.ui, m)));
+        }
+        self.reply.set_text("");
+        self.reply.set_editable(true);
+        let answerable = self.ui.backend.stories().is_some_and(|s| s.takes_reply(&m.key));
+        self.reply.set_visible(answerable);
+        if answerable {
+            let author = m.key.sender.as_deref().unwrap_or_default();
+            let hint = fl!("status-reply-to", name = self.ui.backend.store().display_name(author));
+            self.reply.set_placeholder_text(Some(&hint));
+            self.reply.update_property(&[gtk::accessible::Property::Label(&hint)]);
+        }
+    }
+
+    /// The colours its author chose for a text.
+    fn color(&self) {
+        let look = self.ui.backend.stories().and_then(|s| s.look(&self.items[self.index.get()].key));
+        if let Some(look) = look {
+            self.text.set_attributes(Some(&look::text_attributes(&look)));
+            self.backdrop.show(Some(look));
+        }
+    }
+
+    /// It is on the screen: no longer new, and its author may know.
+    fn seen(&self) {
+        let m = &self.items[self.index.get()];
+        if !is_new(m) {
+            return;
+        }
+        glib::spawn_future_local(glib::clone!(
+            #[strong(rename_to = backend)] self.ui.backend,
+            #[strong(rename_to = key)] m.key,
+            async move {
+                let Some(stories) = backend.stories() else { return };
+                if let Err(e) = stories.status_viewed(&key).await {
+                    log::warn!("status {} is seen here only: {}", key.id, e.detail());
+                }
+            }
+        ));
+    }
+
+    /// Sends what is in the text box to the author.
+    fn answer(self: &Rc<Self>) {
+        let text = self.reply.text().trim().to_string();
+        // Not editable: it is on its way already.
+        if text.is_empty() || !self.reply.is_editable() {
+            return;
+        }
+        let (key, generation) = (self.items[self.index.get()].key.clone(), self.generation.get());
+        self.reply.set_editable(false);
+        let w = Rc::downgrade(self);
+        glib::spawn_future_local(glib::clone!(
+            #[strong(rename_to = ui)] self.ui,
+            async move {
+                let sent = async { ui.backend.stories().supported()?.reply_to_status(&key, &text).await }.await;
+                match &sent {
+                    Ok(()) => ui.toast(fl!("status-reply-sent")),
+                    Err(e) => {
+                        log::warn!("no answer to status {}: {}", key.id, e.detail());
+                        ui.toast(e.message());
+                    }
+                }
+                let Some(v) = w.upgrade().filter(|v| v.generation.get() == generation) else { return };
+                v.reply.set_editable(true);
+                if sent.is_ok() {
+                    v.reply.set_text("");
+                    v.pause.grab_focus();
+                    v.set_paused(false);
+                }
+            }
+        ));
     }
 
     /// The small picture that came with the message.
@@ -404,6 +535,7 @@ impl Viewer {
                 self.fit();
                 self.pic.set_paintable(Some(&texture));
                 self.describe("");
+                self.seen();
                 self.running.replace(Running::Timed { shown: Duration::ZERO, total: reading_time(caption_of(m)) });
             }
             Media::Playable(p) => {
@@ -425,6 +557,7 @@ impl Viewer {
                     None => {
                         self.pic.set_paintable(None::<&gdk::Paintable>);
                         self.describe(m.preview().trim());
+                        self.seen();
                     }
                 }
                 p.stay_at_end();
@@ -445,6 +578,7 @@ impl Viewer {
         self.fit();
         self.pic.set_paintable(Some(frames));
         self.describe("");
+        self.seen();
     }
 
     /// Says what is wrong in the update's place, and goes on after a while.
@@ -486,7 +620,7 @@ impl Viewer {
         glib::spawn_future_local(glib::clone!(
             #[strong(rename_to = ui)] self.ui,
             async move {
-                if !dialogs::confirm(&ui, &fl!("delete-status-confirm"), &fl!("delete-status-body"), &fl!("delete")).await {
+                if !dialogs::confirm(&ui, &fl!("delete-status-confirm", stories = serpents_core::service::stories()), &fl!("delete-status-body"), &fl!("delete")).await {
                     if let Some(v) = w.upgrade() {
                         v.set_paused(was_paused);
                     }
@@ -499,7 +633,7 @@ impl Viewer {
                     #[strong(rename_to = backend)] ui.backend,
                     async move { backend.stories().supported()?.revoke_status(&id).await }
                 ), |ui, _| {
-                    ui.toast(fl!("status-deleted"));
+                    ui.toast(fl!("status-deleted", stories = serpents_core::service::stories()));
                     ui.sidebar.reload_status(ui);
                 });
             }

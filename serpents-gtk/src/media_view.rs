@@ -13,8 +13,8 @@ use crate::player::{self, Player};
 use crate::{Ui, util};
 use crate::i18n::fl;
 
-const BAR: f64 = 3.0;
-const GAP: f64 = 2.0;
+pub const BAR: f64 = 3.0;
+pub const GAP: f64 = 2.0;
 
 pub fn player_key(m: &ChatMessage) -> String {
     format!("{}|{}", m.key.chat, m.key.id)

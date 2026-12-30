@@ -5,11 +5,13 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::glib;
-use serpents_core::backend::Supported;
+use serpents_core::backend::{AudienceKind, StatusAudience, Supported};
 use serpents_core::info::ME;
 use serpents_core::{CallControl, CallInfo, ChatAction, ChatKind, ChatMessage, GroupAction, MsgKey};
 
 use crate::{Ui, util};
+use crate::call_stage::{CallFrame, CallStage};
+use crate::floating::Room;
 use crate::i18n::fl;
 
 thread_local! {
@@ -256,15 +258,18 @@ struct CallHost {
     title: String,
     /// The floating panel, in [`crate::Ui::call_layer`] (hidden while the
     /// call has its own window).
-    panel: gtk::Overlay,
+    panel: CallFrame,
+    /// What it floats over.
+    /// Whether there are pictures: the call has another size then.
+    pictures: Rc<std::cell::Cell<bool>>,
     /// Where the call's content sits in the panel.
     slot: gtk::Box,
     /// The call's content: stage, controls and reactions.
     body: gtk::Widget,
     /// Moves and resizes the panel; on the layer, so it follows the pointer.
     gesture: gtk::GestureDrag,
-    /// Keeps the panel in the window when the window gets smaller.
-    resized: Vec<glib::SignalHandlerId>,
+    /// Gives the panel its size and place.
+    placed: Option<glib::SignalHandlerId>,
     /// The call's own window, while detached.
     window: Option<adw::Window>,
 }
@@ -275,6 +280,7 @@ struct CallUi {
     host: CallHost,
     status: gtk::Label,
     stage: gtk::Stack,
+    videos: CallStage,
     remote: gtk::Picture,
     /// The other person's picture, or a note while their video is off.
     remote_view: gtk::Stack,
@@ -294,7 +300,30 @@ struct CallUi {
     screen: gtk::ToggleButton,
     video_out: Option<crate::video::VideoOut>,
     video_in: Option<crate::video::VideoIn>,
-    screen_session: Option<Box<dyn std::any::Any>>,
+    /// While the screen is shared.
+    screen_session: Option<crate::video::ScreenSession>,
+    /// The camera was on when the sharing began, and will be again.
+    camera_before: bool,
+    /// Since when they have been talking.
+    since: Option<std::time::Instant>,
+    /// Shows for how long.
+    clock: Option<glib::SourceId>,
+    /// Something else is said in its place until then.
+    said: Rc<std::cell::Cell<Option<std::time::Instant>>>,
+}
+
+impl CallUi {
+    fn sharing(&self) -> bool {
+        self.screen_session.is_some()
+    }
+}
+
+impl Drop for CallUi {
+    fn drop(&mut self) {
+        if let Some(clock) = self.clock.take() {
+            clock.remove();
+        }
+    }
 }
 
 thread_local! {
@@ -318,7 +347,8 @@ thread_local! {
 /// some signals synchronously (a paintable resizing while its pipeline stops),
 /// and a handler reached that way skips rather than panic.
 fn with_call<R>(f: impl FnOnce(&mut CallUi) -> R) -> Option<R> {
-    CALL.with(|c| c.try_borrow_mut().ok()?.as_mut().map(f))
+    // (And as the program ends there is nothing at all.)
+    CALL.try_with(|c| c.try_borrow_mut().ok()?.as_mut().map(f)).ok().flatten()
 }
 
 /// Whether the call window of `id` is (still) open.
@@ -363,15 +393,26 @@ pub fn join_call(ui: &Rc<Ui>, link: &str) {
     ), |ui, id| show_call(ui, id, &fl!("call-link"), true, true, None));
 }
 
+fn raw_video(ui: &Ui) -> bool {
+    ui.backend.calls().is_some_and(|c| c.abilities().raw_video)
+}
+
+/// Whether one can call the people of `chat`.
+pub fn can_call(ui: &Ui, chat: &str) -> bool {
+    let kind = ui.backend.store().kind_of(chat);
+    !crate::util::is_me(ui, chat) && ui.backend.calls().is_some_and(|c| kind == ChatKind::Direct || kind == ChatKind::Group && c.abilities().groups)
+}
+
 /// Opens camera + decoder (the desktop may ask the user first); toasts and
 /// returns `None` if video is unavailable.
 async fn open_video(ui: &Rc<Ui>) -> Option<(serpents_core::VideoEndpoints, crate::video::VideoOut, crate::video::VideoIn)> {
-    let mut result = crate::video::camera().await.and_then(crate::video::open);
+    let raw = raw_video(ui);
+    let mut result = crate::video::camera().await.and_then(|c| crate::video::open(c, raw));
     if let Err(e) = &result {
         // The kept portal remote may no longer work: once more with a new one.
         log::info!("camera failed ({e:?}); asking the portal again");
         crate::video::forget_camera_remote();
-        result = crate::video::camera().await.and_then(crate::video::open);
+        result = crate::video::camera().await.and_then(|c| crate::video::open(c, raw));
     }
     match result {
         Ok(v) => Some(v),
@@ -483,6 +524,11 @@ pub fn stop_ringing(id: &str) {
     }
 }
 
+const LARGE_FACE: i32 = 96;
+const SMALL_FACE: i32 = 32;
+const MICROPHONE_ON: &str = "audio-input-microphone-symbolic";
+const MICROPHONE_OFF: &str = "microphone-disabled-symbolic";
+
 fn show_call(
     ui: &Rc<Ui>,
     call_id: String,
@@ -500,34 +546,34 @@ fn show_call(
     content.set_margin_end(18);
     let status = gtk::Label::new(Some(&fl!("connecting")));
     status.add_css_class("dim-label");
+    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
     content.append(&status);
 
-    // The other person's video fills most of the stage, with their name at
-    // its foot and reactions floating in the middle; the self-view is a tile
-    // of its own beside it, never covering their picture.
+    // The other person's picture, with their name at its foot and reactions floating
+    // in the middle; and ours.
     let remote = gtk::Picture::new();
     remote.set_content_fit(gtk::ContentFit::Contain);
     remote.set_hexpand(true);
     remote.set_vexpand(true);
     let note_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
     note_box.set_valign(gtk::Align::Center);
-    note_box.append(&adw::Avatar::new(96, Some(title), true));
+    let face = adw::Avatar::new(LARGE_FACE, Some(title), true);
+    note_box.append(&face);
     let remote_note = gtk::Label::new(Some(&fl!("call-peer-video-waiting")));
     remote_note.add_css_class("call-video-note");
+    remote_note.set_ellipsize(gtk::pango::EllipsizeMode::End);
     note_box.append(&remote_note);
     let remote_view = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).build();
     remote_view.add_named(&note_box, Some("note"));
     remote_view.add_named(&remote, Some("picture"));
     remote_view.set_visible_child_name("note");
     let local = gtk::Picture::new();
-    local.set_content_fit(gtk::ContentFit::Cover);
-    local.set_size_request(256, 192);
     let name_chip = gtk::Label::new(Some(title));
     name_chip.add_css_class("call-name-chip");
     name_chip.set_halign(gtk::Align::Start);
     name_chip.set_valign(gtk::Align::End);
-    name_chip.set_margin_start(12);
-    name_chip.set_margin_bottom(12);
+    name_chip.set_margin_start(8);
+    name_chip.set_margin_bottom(8);
     name_chip.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let reaction = gtk::Label::new(None);
     reaction.add_css_class("call-reaction");
@@ -538,8 +584,6 @@ fn show_call(
     let remote_tile = gtk::Overlay::new();
     remote_tile.add_css_class("call-video");
     remote_tile.set_overflow(gtk::Overflow::Hidden);
-    remote_tile.set_size_request(320, 180);
-    remote_tile.set_hexpand(true);
     remote_tile.set_child(Some(&remote_view));
     remote_tile.add_overlay(&name_chip);
     remote_tile.add_overlay(&reaction);
@@ -561,31 +605,40 @@ fn show_call(
     let self_tile = gtk::Overlay::new();
     self_tile.add_css_class("call-video");
     self_tile.set_overflow(gtk::Overflow::Hidden);
-    self_tile.set_valign(gtk::Align::End);
     self_tile.set_child(Some(&local));
     self_tile.add_overlay(&self_chip);
     self_tile.add_overlay(&my_reaction);
     self_tile.set_visible(false);
-    // Their video keeps 16:9 at any size of the panel or window.
-    let remote_frame = gtk::AspectFrame::new(0.5, 0.5, 16.0 / 9.0, false);
-    remote_frame.set_child(Some(&remote_tile));
-    remote_frame.set_hexpand(true);
-    remote_frame.set_vexpand(true);
-    let overlay = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    overlay.append(&remote_frame);
-    overlay.append(&self_tile);
-    let avatar = adw::Avatar::new(96, Some(title), true);
+    let videos = CallStage::new(&[(remote_tile.clone().upcast(), remote.clone()), (self_tile.clone().upcast(), local.clone())], glib::clone!(
+        #[weak] face,
+        #[weak] remote_note,
+        #[weak] remote_tile,
+        #[weak] local,
+        move |tile, large| {
+            if tile == remote_tile.upcast_ref::<gtk::Widget>() {
+                face.set_size(if large { LARGE_FACE } else { SMALL_FACE });
+                remote_note.set_visible(large);
+            } else {
+                // Small, it is only to see that one is in it.
+                local.set_content_fit(if large { gtk::ContentFit::Contain } else { gtk::ContentFit::Cover });
+            }
+            tile.set_tooltip_text((!large).then(|| fl!("call-enlarge")).as_deref());
+        }
+    ));
+    videos.set_vexpand(true);
+    let avatar = adw::Avatar::new(LARGE_FACE, Some(title), true);
     let stage = gtk::Stack::new();
     // Only as tall as what it shows: small for a voice call.
     stage.set_vhomogeneous(false);
-    stage.set_interpolate_size(true);
+    stage.set_hhomogeneous(false);
     stage.add_named(&avatar, Some("avatar"));
-    stage.add_named(&overlay, Some("video"));
+    stage.add_named(&videos, Some("video"));
     content.append(&stage);
 
-    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     controls.set_halign(gtk::Align::Center);
-    let mute = gtk::ToggleButton::builder().icon_name("microphone-sensitivity-muted-symbolic").tooltip_text(fl!("mute")).build();
+    let mute = gtk::ToggleButton::builder().icon_name(MICROPHONE_ON).tooltip_text(fl!("mute")).build();
+    mute.add_css_class("call-mute");
     let camera = gtk::ToggleButton::builder().icon_name("camera-video-symbolic").tooltip_text(fl!("camera")).build();
     let screen = gtk::ToggleButton::builder().icon_name("video-display-symbolic").tooltip_text(fl!("share-screen")).build();
     let hand = gtk::ToggleButton::builder().icon_name("emoji-body-symbolic").tooltip_text(fl!("raise-hand")).build();
@@ -600,8 +653,11 @@ fn show_call(
     // How a 1:1 call raises a hand is not known yet (WhatsApp sends it inside the call's
     // media, not as a call message); the library raises hands in group calls only.
     hand.set_visible(group);
+    let abilities = ui.backend.calls().map(|c| c.abilities());
+    add.set_visible(abilities.is_some_and(|a| a.invites));
 
-    let reactions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let reactions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    reactions.add_css_class("call-reactions");
     reactions.set_halign(gtk::Align::Center);
     for e in ["👍", "❤️", "😂", "👏", "🎉"] {
         let b = gtk::Button::with_label(e);
@@ -630,6 +686,7 @@ fn show_call(
     ));
     more.set_popover(Some(&chooser));
     reactions.append(&more);
+    reactions.set_visible(abilities.is_some_and(|a| a.reactions));
     content.append(&reactions);
 
     let waiting = gtk::ListBox::new();
@@ -651,7 +708,13 @@ fn show_call(
     mute.connect_toggled(glib::clone!(
         #[strong] ui,
         #[strong] call_id,
-        move |b| control(&ui, &call_id, CallControl::Mute(b.is_active()))
+        move |b| {
+            let muted = b.is_active();
+            // Crossed out, and red (see the style sheet).
+            b.set_icon_name(if muted { MICROPHONE_OFF } else { MICROPHONE_ON });
+            b.set_tooltip_text(Some(&if muted { fl!("unmute-microphone") } else { fl!("mute") }));
+            control(&ui, &call_id, CallControl::Mute(muted));
+        }
     ));
     hand.connect_toggled(glib::clone!(
         #[strong] ui,
@@ -679,42 +742,48 @@ fn show_call(
         #[strong] ui,
         #[strong] call_id,
         move |b| {
-            let already = with_call(|c| c.video_out.is_some()).unwrap_or(false);
-            if b.is_active() && already {
+            if !b.is_active() {
+                // Not the screen, which is sent in its place.
+                let was_on = with_call(|c| !c.sharing() && c.video_out.take().is_some()).unwrap_or(false);
+                if was_on {
+                    with_call(refresh_stage);
+                    control(&ui, &call_id, CallControl::StopVideo);
+                }
                 return;
             }
-            if b.is_active() {
-                let screen_on = with_call(|c| c.screen.is_active()).unwrap_or(false);
-                if screen_on {
-                    return;
-                }
-                // Not again while the desktop asks for permission.
-                b.set_sensitive(false);
-                glib::spawn_future_local(glib::clone!(
-                    #[strong] b,
-                    #[strong] ui,
-                    #[strong] call_id,
-                    async move {
-                        let video = open_video(&ui).await;
-                        b.set_sensitive(true);
-                        if !call_open(&call_id) {
-                            return;
-                        }
-                        if let Some((endpoints, out, inp)) = video {
-                            attach_video(out, Some(inp));
-                            control(&ui, &call_id, CallControl::StartVideo(endpoints));
-                        } else {
-                            b.set_active(false);
-                        }
-                    }
-                ));
-            } else {
-                with_call(|c| {
-                    c.video_out = None;
-                    refresh_stage(c);
-                });
-                control(&ui, &call_id, CallControl::StopVideo);
+            // The camera instead of the screen.
+            let screen = with_call(|c| {
+                c.camera_before = false;
+                c.sharing().then(|| c.screen.clone())
+            });
+            if let Some(screen) = screen.flatten() {
+                screen.set_active(false);
             }
+            if with_call(|c| c.video_out.is_some()).unwrap_or(false) {
+                return;
+            }
+            // Not again while the desktop asks for permission.
+            b.set_sensitive(false);
+            glib::spawn_future_local(glib::clone!(
+                #[strong] b,
+                #[strong] ui,
+                #[strong] call_id,
+                async move {
+                    let video = open_video(&ui).await;
+                    b.set_sensitive(true);
+                    if !call_open(&call_id) {
+                        return;
+                    }
+                    // The screen may be shared meanwhile.
+                    let video = video.filter(|_| !with_call(|c| c.sharing()).unwrap_or(false));
+                    if let Some((endpoints, out, inp)) = video {
+                        attach_video(out, Some(inp));
+                        control(&ui, &call_id, CallControl::StartVideo(endpoints));
+                    } else {
+                        b.set_active(false);
+                    }
+                }
+            ));
         }
     ));
     screen.connect_toggled(glib::clone!(
@@ -722,52 +791,28 @@ fn show_call(
         #[strong] call_id,
         move |b| {
             if !b.is_active() {
-                with_call(|c| {
-                    c.video_out = None;
-                    c.screen_session = None;
-                    refresh_stage(c);
-                });
-                control(&ui, &call_id, CallControl::StopVideo);
-                control(&ui, &call_id, CallControl::ScreenShare(false));
-                return;
+                return stop_sharing(&ui, &call_id);
             }
+            // Not again while the desktop asks which one.
+            b.set_sensitive(false);
             glib::spawn_future_local(glib::clone!(
                 #[strong] ui,
                 #[strong] call_id,
                 #[strong] b,
                 async move {
-                    match crate::video::pick_screen(ui.window.upcast_ref()).await {
-                        Ok((fd, node, session)) => {
-                            let had_video = with_call(|c| c.video_out.take().is_some()).unwrap_or(false);
-                            if had_video {
-                                control(&ui, &call_id, CallControl::StopVideo);
-                            }
-                            match crate::video::VideoOut::start(crate::video::Source::Screen { fd, node }) {
-                                Ok((outgoing, out)) => {
-                                    let (incoming, inp) = match crate::video::VideoIn::start() {
-                                        Ok(v) => v,
-                                        Err(e) => {
-                                            b.set_active(false);
-                                            return ui.fail(fl!("no-video-codec"), format!("{e:?}"));
-                                        }
-                                    };
-                                    attach_video(out, Some(inp));
-                                    with_call(|c| c.screen_session = Some(session));
-                                    control(&ui, &call_id, CallControl::StartVideo(serpents_core::VideoEndpoints { outgoing, incoming }));
-                                    control(&ui, &call_id, CallControl::ScreenShare(true));
-                                }
-                                Err(e) => {
-                                    ui.fail(fl!("screen-capture-failed"), format!("{e:?}"));
-                                    b.set_active(false);
-                                }
-                            }
-                        }
-                        Err(e) => {
+                    let picked = crate::video::pick_screen(ui.window.upcast_ref()).await;
+                    b.set_sensitive(true);
+                    // The call may be over: what was picked is let go of.
+                    if !call_open(&call_id) {
+                        return;
+                    }
+                    if let Err(e) = picked.and_then(|(source, session)| share(&ui, &call_id, source, session)) {
+                        b.set_active(false);
+                        match e {
                             // Closed by the user: nothing went wrong.
-                            if !matches!(e, crate::video::Error::Refused) {
-                                ui.fail(fl!("screen-capture-failed"), format!("{e:?}"));
-                            }
-                            b.set_active(false);
+                            crate::video::Error::Refused => {}
+                            crate::video::Error::NoCodec => ui.fail(fl!("no-video-codec"), "no H.264 encoder or decoder in GStreamer"),
+                            e => ui.fail(fl!("screen-capture-failed"), format!("{e:?}")),
                         }
                     }
                 }
@@ -791,6 +836,7 @@ fn show_call(
             host,
             status,
             stage: stage.clone(),
+            videos,
             remote,
             remote_view,
             remote_note,
@@ -807,6 +853,10 @@ fn show_call(
             video_out: None,
             video_in: None,
             screen_session: None,
+            camera_before: false,
+            since: None,
+            clock: None,
+            said: Rc::default(),
         }))
     });
     if let Some((out, inp)) = media {
@@ -818,24 +868,84 @@ fn show_call(
     }
 }
 
+/// Sends a screen or window in place of the camera, until either side ends it.
+fn share(ui: &Rc<Ui>, call_id: &str, source: crate::video::Source, session: crate::video::ScreenSession) -> Result<(), crate::video::Error> {
+    // The camera stays on if this fails.
+    let (endpoints, mut out, inp) = crate::video::open(source, raw_video(ui))?;
+    let ended = glib::clone!(
+        #[weak] ui,
+        #[to_owned] call_id,
+        move || {
+            // Not from within what is about to be dropped.
+            glib::idle_add_local_once(glib::clone!(
+                #[strong] ui,
+                #[strong] call_id,
+                move || {
+                    let screen = with_call(|c| (c.id == call_id && c.sharing()).then(|| c.screen.clone())).flatten();
+                    if let Some(screen) = screen {
+                        ui.toast(fl!("screen-share-ended"));
+                        screen.set_active(false);
+                    }
+                }
+            ));
+        }
+    );
+    out.on_end(ended.clone());
+    session.on_end(ended);
+    let camera = with_call(|c| {
+        c.camera_before = c.video_out.take().is_some();
+        c.screen_session = Some(session);
+        c.camera_before.then(|| c.camera.clone())
+    });
+    if let Some(camera) = camera.flatten() {
+        control(ui, call_id, CallControl::StopVideo);
+        camera.set_active(false);
+    }
+    attach_video(out, Some(inp));
+    control(ui, call_id, CallControl::StartVideo(endpoints));
+    control(ui, call_id, CallControl::ScreenShare(true));
+    Ok(())
+}
+
+/// Ends the sharing, here and for the desktop; the camera is on again if it was before.
+fn stop_sharing(ui: &Rc<Ui>, call_id: &str) {
+    // Taken out first: stopping them emits signals whose handlers look at the call again.
+    let shared = with_call(|c| c.screen_session.take().map(|s| (c.video_out.take(), s, std::mem::take(&mut c.camera_before), c.camera.clone())));
+    // Nothing was picked.
+    let Some((out, session, camera_before, camera)) = shared.flatten() else { return };
+    drop(out);
+    drop(session);
+    with_call(refresh_stage);
+    control(ui, call_id, CallControl::StopVideo);
+    control(ui, call_id, CallControl::ScreenShare(false));
+    if camera_before {
+        camera.set_active(true);
+    }
+}
+
 /// Installs capture/decoder pipelines in the open call window.
 fn attach_video(out: crate::video::VideoOut, inp: Option<crate::video::VideoIn>) {
     with_call(|c| {
         c.local.set_paintable(out.preview.as_ref());
         c.video_out = Some(out);
         if let Some(i) = inp {
-            c.remote.set_paintable(i.paintable.as_ref());
-            // The first decoded picture gives the paintable its size: only
-            // then is there something to show.
-            if let Some(p) = &i.paintable {
-                p.connect_invalidate_size(|_| {
-                    with_call(refresh_stage);
-                });
-            }
-            c.video_in = Some(i);
+            watch(c, i);
         }
         refresh_stage(c);
     });
+}
+
+/// The other person's pictures are shown.
+fn watch(c: &mut CallUi, pictures: crate::video::VideoIn) {
+    c.remote.set_paintable(pictures.paintable.as_ref());
+    // The first decoded picture gives the paintable its size: only
+    // then is there something to show.
+    if let Some(p) = &pictures.paintable {
+        p.connect_invalidate_size(|_| {
+            with_call(refresh_stage);
+        });
+    }
+    c.video_in = Some(pictures);
 }
 
 /// Shows the video stage while either camera is involved, the avatar
@@ -847,7 +957,9 @@ fn refresh_stage(c: &mut CallUi) {
     c.self_tile.set_visible(ours);
     let frames = c.remote.paintable().is_some_and(|p| p.intrinsic_width() > 0);
     let theirs = c.video_in.is_some() && c.peer_video != Some(PeerVideo::Off) && (frames || c.peer_video.is_some());
-    c.stage.set_visible_child_name(if ours || theirs { "video" } else { "avatar" });
+    let pictures = ours || theirs;
+    c.stage.set_visible_child_name(if pictures { "video" } else { "avatar" });
+    c.host.show_pictures(pictures);
     let note = match c.peer_video {
         Some(PeerVideo::Off) => Some(fl!("call-peer-camera-off")),
         Some(PeerVideo::Paused) => Some(fl!("call-peer-video-paused")),
@@ -861,10 +973,59 @@ fn refresh_stage(c: &mut CallUi) {
         }
         None => c.remote_view.set_visible_child_name("picture"),
     }
+    // A picture may have come, or be of another shape.
+    c.videos.refresh();
+}
+
+/// How far the call is, in place of its status; once connected, for how long.
+pub fn call_phase(call_id: &str, phase: serpents_core::CallPhase) {
+    use serpents_core::CallPhase;
+    with_call(|c| {
+        if c.id != call_id {
+            return;
+        }
+        match phase {
+            CallPhase::Ringing => c.status.set_label(&fl!("call-ringing")),
+            CallPhase::Reconnecting => c.status.set_label(&fl!("call-reconnecting")),
+            CallPhase::Connected if c.clock.is_some() => {}
+            CallPhase::Connected => {
+                let since = std::time::Instant::now();
+                c.since = Some(since);
+                let said = c.said.clone();
+                c.status.add_css_class("numeric");
+                c.status.set_label(&crate::player::clock(since.elapsed()));
+                let status = c.status.downgrade();
+                c.clock = Some(glib::timeout_add_seconds_local(1, move || {
+                    let over = said.get().is_none_or(|until| until <= std::time::Instant::now());
+                    if let Some(status) = status.upgrade().filter(|_| over) {
+                        status.set_label(&crate::player::clock(since.elapsed()));
+                    }
+                    glib::ControlFlow::Continue
+                }));
+            }
+        }
+    });
+}
+
+/// For how long they have been talking in a call, while it goes on.
+pub fn talked(call_id: &str) -> Option<std::time::Duration> {
+    with_call(|c| c.since.filter(|_| c.id == call_id)).flatten().map(|since| since.elapsed())
 }
 
 /// The other person turned their camera on, off, or paused it.
-pub fn call_peer_video(call_id: &str, video: serpents_core::PeerVideo) {
+pub fn call_peer_video(ui: &Rc<Ui>, call_id: &str, video: serpents_core::PeerVideo) {
+    // Nothing shows their pictures yet, as our camera was never on.
+    let blind = with_call(|c| c.id == call_id && c.video_in.is_none()).unwrap_or(false);
+    let abilities = ui.backend.calls().map(|c| c.abilities());
+    if blind && video == serpents_core::PeerVideo::On && abilities.is_some_and(|a| a.one_way_video) {
+        match crate::video::VideoIn::start(raw_video(ui)) {
+            Ok((pictures, inp)) => {
+                with_call(|c| watch(c, inp));
+                control(ui, call_id, CallControl::ReceiveVideo(pictures));
+            }
+            Err(e) => ui.fail(fl!("no-video-codec"), format!("{e:?}")),
+        }
+    }
     with_call(|c| {
         if c.id == call_id {
             c.peer_video = Some(video);
@@ -903,6 +1064,28 @@ fn control(ui: &Rc<Ui>, id: &str, c: CallControl) {
     ), |_, _| {});
 }
 
+/// As the app is about to close: ends the call, if there is one. What is returned is to be
+/// waited for before the app ends, so that the others hear of it.
+pub fn leave_call(ui: &Rc<Ui>) -> Option<impl Future<Output = ()> + 'static> {
+    let id = with_call(|c| c.id.clone())?;
+    close_call_dialog(ui);
+    let backend = ui.backend.clone();
+    Some(async move {
+        let hang_up = async { backend.calls().supported()?.call_control(&id, CallControl::Hangup).await };
+        match glib::future_with_timeout(std::time::Duration::from_secs(1), hang_up).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::warn!("the call is not hung up: {}", e.detail()),
+            Err(_) => log::warn!("hanging up takes too long"),
+        }
+    })
+}
+
+/// The window is hidden and the app goes on: a call then has a window of its own, or
+/// nobody would see that it goes on, too.
+pub fn keep_call(ui: &Rc<Ui>) {
+    detach_call(ui);
+}
+
 /// Ends the call's display: the panel and its own window go, the media stops.
 pub fn close_call_dialog(ui: &Rc<Ui>) {
     // Taken out first: stopping the pipelines (dropping the call's media)
@@ -914,8 +1097,8 @@ pub fn close_call_dialog(ui: &Rc<Ui>) {
     }
     let host_window = call.host.window.take();
     ui.call_layer.remove_controller(&call.host.gesture);
-    for handler in std::mem::take(&mut call.host.resized) {
-        ui.window.disconnect(handler);
+    if let Some(placed) = call.host.placed.take() {
+        ui.call_layer.disconnect(placed);
     }
     let panel = call.host.panel.clone();
     drop(call);
@@ -949,19 +1132,30 @@ fn float_call(ui: &Rc<Ui>, title: &str, body: &gtk::Widget) -> CallHost {
     grip.add_css_class("call-panel-grip");
     grip.set_cursor_from_name(Some("se-resize"));
     grip.set_tooltip_text(Some(&fl!("call-resize")));
-    let panel = gtk::Overlay::new();
+    let with_grip = gtk::Overlay::new();
+    with_grip.set_child(Some(&frame));
+    with_grip.add_overlay(&grip);
+    let panel = CallFrame::new(&with_grip);
     panel.add_css_class("call-panel");
     panel.set_overflow(gtk::Overflow::Hidden);
-    panel.set_child(Some(&frame));
-    panel.add_overlay(&grip);
-    panel.set_halign(gtk::Align::Start);
-    panel.set_valign(gtk::Align::Start);
-    let room = layer.width().max(ui.window.default_width());
-    // About half the window: the chats beside it stay in view.
-    let width = (room * 11 / 20).clamp(PANEL_MIN_WIDTH, 960).min((room - 2 * PANEL_MARGIN).max(PANEL_MIN_WIDTH));
-    panel.set_width_request(width);
-    panel.set_margin_start((room - width - PANEL_MARGIN).max(0));
-    panel.set_margin_top(PANEL_MARGIN);
+    let pictures = Rc::new(std::cell::Cell::new(false));
+    let room = room_for_call(ui);
+    // Asked whenever the window is laid out.
+    let placed = layer.connect_get_child_position(glib::clone!(
+        #[weak] panel,
+        #[strong] pictures,
+        #[strong] room,
+        #[upgrade_or] None,
+        move |_, child| {
+            if child != panel.upcast_ref::<gtk::Widget>() {
+                return None;
+            }
+            let room = room();
+            let size = panel.fit(call_size(room, pictures.get()), (room.width, room.height));
+            let (x, y) = room.place(size, FLOATING.with(|f| f.share.get()));
+            Some(gtk::gdk::Rectangle::new(x, y, size.0, size.1))
+        }
+    ));
     layer.add_overlay(&panel);
     detach.connect_clicked(glib::clone!(
         #[strong] ui,
@@ -973,8 +1167,10 @@ fn float_call(ui: &Rc<Ui>, title: &str, body: &gtk::Widget) -> CallHost {
     #[derive(Clone, Copy)]
     enum Drag {
         None,
+        /// From this corner.
         Move(i32, i32),
-        Resize(i32),
+        /// From this size, with the upper left corner staying there.
+        Resize((i32, i32), (i32, i32)),
     }
     let mode = Rc::new(std::cell::Cell::new(Drag::None));
     let gesture = gtk::GestureDrag::new();
@@ -988,17 +1184,21 @@ fn float_call(ui: &Rc<Ui>, title: &str, body: &gtk::Widget) -> CallHost {
         move |gesture, x, y| {
             let inside = |w: &gtk::Widget, area: &gtk::Widget| w == area || w.is_ancestor(area);
             let picked = layer.pick(x, y, gtk::PickFlags::DEFAULT);
+            let corner = panel.compute_bounds(&layer).map_or((0, 0), |b| (b.x().round() as i32, b.y().round() as i32));
             let drag = match picked {
-                Some(w) if panel.is_visible() && inside(&w, grip.upcast_ref()) => Drag::Resize(panel.width()),
+                Some(w) if panel.is_visible() && inside(&w, grip.upcast_ref()) => Drag::Resize((panel.width(), panel.height()), corner),
                 Some(w) if panel.is_visible()
                     && inside(&w, header.upcast_ref())
                     && !w.ancestor(gtk::Button::static_type()).is_some_and(|b| b.is_ancestor(&header)) =>
                 {
-                    Drag::Move(panel.margin_start(), panel.margin_top())
+                    Drag::Move(corner.0, corner.1)
                 }
                 _ => Drag::None,
             };
             mode.set(drag);
+            if matches!(drag, Drag::Move(..)) {
+                header.set_cursor_from_name(Some("grabbing"));
+            }
             if matches!(drag, Drag::None) {
                 gesture.set_state(gtk::EventSequenceState::Denied);
             } else {
@@ -1008,52 +1208,109 @@ fn float_call(ui: &Rc<Ui>, title: &str, body: &gtk::Widget) -> CallHost {
     ));
     gesture.connect_drag_update(glib::clone!(
         #[strong] mode,
+        #[strong] pictures,
         #[weak] panel,
-        #[weak] layer,
         move |_, dx, dy| {
-            match mode.get() {
-                Drag::Move(x, y) => {
-                    panel.set_margin_start((x + dx as i32).clamp(0, (layer.width() - panel.width()).max(0)));
-                    panel.set_margin_top((y + dy as i32).clamp(0, (layer.height() - panel.height()).max(0)));
+            let (dx, dy) = (dx.round() as i32, dy.round() as i32);
+            let room = room();
+            let (size, corner) = match mode.get() {
+                Drag::None => return,
+                Drag::Move(x, y) => ((panel.width(), panel.height()), (x + dx, y + dy)),
+                Drag::Resize((width, height), corner) => {
+                    // Up to the edge of the room.
+                    let most = (room.x + room.width - corner.0, room.y + room.height - corner.1);
+                    let size = panel.fit(((width + dx).max(PANEL_MIN_WIDTH), Some(height + dy)), most);
+                    FLOATING.with(|f| if pictures.get() { &f.pictures } else { &f.voice }.set(Some(size)));
+                    (size, corner)
                 }
-                Drag::Resize(w) => {
-                    let most = (layer.width() - panel.margin_start()).max(PANEL_MIN_WIDTH);
-                    panel.set_width_request((w + dx as i32).clamp(PANEL_MIN_WIDTH, most));
-                }
-                Drag::None => {}
-            }
+            };
+            FLOATING.with(|f| f.share.set(room.share(size, corner, f.share.get())));
+            panel.queue_resize();
         }
     ));
-    gesture.connect_drag_end(move |_, _, _| mode.set(Drag::None));
+    gesture.connect_drag_end(glib::clone!(
+        #[weak] header,
+        move |_, _, _| {
+            mode.set(Drag::None);
+            header.set_cursor_from_name(Some("grab"));
+        }
+    ));
     layer.add_controller(gesture.clone());
 
-    // A smaller window keeps the panel in view.
-    let keep_inside = glib::clone!(
-        #[weak] panel,
-        #[weak] layer,
-        move |_: &adw::ApplicationWindow| {
-            // After the new size is laid out.
-            glib::idle_add_local_once(glib::clone!(
-                #[weak] panel,
-                #[weak] layer,
-                move || {
-                    panel.set_margin_start(panel.margin_start().min((layer.width() - panel.width()).max(0)));
-                    panel.set_margin_top(panel.margin_top().min((layer.height() - panel.height()).max(0)));
-                }
-            ));
-        }
-    );
-    let k = keep_inside.clone();
-    let resized = vec![
-        ui.window.connect_default_width_notify(move |w| k(w)),
-        ui.window.connect_default_height_notify(move |w| keep_inside(w)),
-    ];
-    CallHost { title: title.to_string(), panel, slot, body: body.clone(), gesture, resized, window: None }
+    CallHost { title: title.to_string(), panel, pictures, slot, body: body.clone(), gesture, placed: Some(placed), window: None }
 }
 
-/// The floating panel's distance from the window's edges, and narrowest width.
-const PANEL_MARGIN: i32 = 16;
-const PANEL_MIN_WIDTH: i32 = 480;
+/// Its narrowest width, if its buttons do not need more.
+const PANEL_MIN_WIDTH: i32 = 240;
+
+/// Where the user has the call, and how large: one size with pictures and one without, for
+/// this call and the next ones. Not chosen yet: [`call_size`] says.
+struct Floating {
+    voice: std::cell::Cell<Option<(i32, i32)>>,
+    pictures: std::cell::Cell<Option<(i32, i32)>>,
+    /// Of the room beside it: 0 at the left and at the top, 1 at the right and at the
+    /// bottom.
+    share: std::cell::Cell<(f64, f64)>,
+}
+
+thread_local! {
+    static FLOATING: Floating = const { Floating { voice: std::cell::Cell::new(None), pictures: std::cell::Cell::new(None), share: std::cell::Cell::new((1.0, 0.0)) } };
+    /// In a window of its own: without and with pictures.
+    static DETACHED: [std::cell::Cell<(i32, i32)>; 2] = const { [std::cell::Cell::new((420, 360)), std::cell::Cell::new((1040, 760))] };
+}
+
+/// The size the floating call is to have.
+fn call_size(room: Room, pictures: bool) -> (i32, Option<i32>) {
+    let chosen = FLOATING.with(|f| if pictures { f.pictures.get() } else { f.voice.get() });
+    match chosen {
+        Some((width, height)) => (width, Some(height)),
+        // The chats beside it stay in view. Around the picture: title and buttons.
+        None if pictures => {
+            let width = (room.width * 11 / 20).clamp(PANEL_MIN_WIDTH, 960);
+            (width, Some(width * 9 / 16 + 220))
+        }
+        None => (320, None),
+    }
+}
+
+/// Where the call may be: not over the bars at the top and at the bottom, of both sides.
+/// Also of the side that is not shown now, or the call would jump whenever the window goes
+/// from two sides to one, or slides from one to the other.
+fn room_for_call(ui: &Rc<Ui>) -> Rc<dyn Fn() -> Room> {
+    let ui = Rc::downgrade(ui);
+    // As high as each was when it was last to be seen.
+    let heights: [std::cell::Cell<i32>; 4] = Default::default();
+    Rc::new(move || {
+        let Some(ui) = ui.upgrade() else { return Room::new((1, 1), 0, 1) };
+        let bars: [&gtk::Widget; 4] = [ui.sidebar.header.upcast_ref(), ui.chat.header.upcast_ref(), ui.sidebar.switcher.upcast_ref(), ui.chat.bottom.upcast_ref()];
+        for (bar, height) in bars.iter().zip(&heights) {
+            if bar.is_mapped() && bar.height() > 0 {
+                height.set(bar.height());
+            }
+        }
+        // Where one writes, only if there is a chat.
+        let writing = if ui.chat.current().is_some() { heights[3].get() } else { 0 };
+        let size = (ui.call_layer.width(), ui.call_layer.height());
+        Room::new(size, heights[0].get().max(heights[1].get()), size.1 - heights[2].get().max(writing))
+    })
+}
+
+impl CallHost {
+    /// With pictures or without: as large as it was the last time it was so.
+    fn show_pictures(&self, on: bool) {
+        if self.pictures.replace(on) == on {
+            return;
+        }
+        if let Some(window) = self.window.as_ref().filter(|w| !w.is_maximized()) {
+            DETACHED.with(|sizes| {
+                sizes[usize::from(!on)].set((window.width(), window.height()));
+                let (width, height) = sizes[usize::from(on)].get();
+                window.set_default_size(width, height);
+            });
+        }
+        self.panel.queue_resize();
+    }
+}
 
 /// Gives the call a window of its own (the panel goes); closing that window,
 /// or its button, puts the call back into the main window.
@@ -1069,7 +1326,9 @@ fn detach_call(ui: &Rc<Ui>) {
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
         view.set_content(Some(&c.host.body));
-        let window = adw::Window::builder().title(&c.host.title).default_width(1040).default_height(760).content(&view).build();
+        let window = adw::Window::builder().title(&c.host.title).content(&view).build();
+        let (width, height) = DETACHED.with(|s| s[usize::from(c.host.pictures.get())].get());
+        window.set_default_size(width, height);
         window.set_application(ui.window.application().as_ref());
         attach.connect_clicked(|_| attach_call());
         window.connect_close_request(|_| {
@@ -1093,6 +1352,9 @@ fn attach_call() {
         let window = c.host.window.take()?;
         if let Some(view) = window.content().and_downcast::<adw::ToolbarView>() {
             view.set_content(None::<&gtk::Widget>);
+        }
+        if !window.is_maximized() {
+            DETACHED.with(|s| s[usize::from(c.host.pictures.get())].set((window.width(), window.height())));
         }
         c.host.slot.append(&c.host.body);
         c.host.panel.set_visible(true);
@@ -1131,6 +1393,8 @@ pub fn call_status(call_id: &str, text: &str) {
     with_call(|c| {
         if c.id == call_id {
             c.status.set_label(text);
+            // Time to read it, before the clock goes on.
+            c.said.set(Some(std::time::Instant::now() + std::time::Duration::from_secs(4)));
         }
     });
 }
@@ -1211,20 +1475,167 @@ pub fn call_video_request(ui: &Rc<Ui>, call_id: &str) {
 
 // ---------------------------------------------------------------- status
 
+/// What a text can stand on: white has the higher contrast on all of them, as one of the
+/// services takes white in any case.
+const STATUS_COLORS: [u32; 7] = [0xFF1A_5FB4, 0xFF1F_6F5C, 0xFF61_3583, 0xFFA5_1D2D, 0xFFB0_3D00, 0xFF63_452C, 0xFF3D_3846];
+/// More is shown by none of the services.
+const STATUS_LENGTH: i32 = 700;
+
+/// Asks for a text and the colour it stands on.
+async fn write_status(ui: &Rc<Ui>) -> Option<(String, u32)> {
+    let dialog = adw::AlertDialog::new(Some(&fl!("text-status", stories = serpents_core::service::stories())), Some(&fl!("text-status-body")));
+    dialog.add_response("cancel", &fl!("cancel"));
+    dialog.add_response("ok", &fl!("next"));
+    dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    dialog.set_response_enabled("ok", false);
+
+    let text = gtk::TextView::builder()
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .justification(gtk::Justification::Center)
+        .accepts_tab(false)
+        .top_margin(16)
+        .bottom_margin(16)
+        .left_margin(16)
+        .right_margin(16)
+        .build();
+    text.update_property(&[gtk::accessible::Property::Label(&fl!("status-text", stories = serpents_core::service::stories()))]);
+    text.buffer().connect_changed(glib::clone!(
+        #[weak] dialog,
+        move |b| {
+            let written = b.text(&b.start_iter(), &b.end_iter(), false);
+            dialog.set_response_enabled("ok", !written.trim().is_empty());
+            if b.char_count() > STATUS_LENGTH {
+                // Not while it is being put in.
+                glib::idle_add_local_once(glib::clone!(
+                    #[weak] b,
+                    move || b.delete(&mut b.iter_at_offset(STATUS_LENGTH), &mut b.end_iter())
+                ));
+            }
+        }
+    ));
+    let editor = gtk::ScrolledWindow::builder().child(&text).min_content_height(180).max_content_height(320).propagate_natural_height(true).build();
+    editor.add_css_class("status-editor");
+    editor.set_overflow(gtk::Overflow::Hidden);
+
+    let chosen = Rc::new(std::cell::Cell::new(0));
+    let colors = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    colors.set_halign(gtk::Align::Center);
+    let mut first: Option<gtk::ToggleButton> = None;
+    for i in 0..STATUS_COLORS.len() {
+        let swatch = gtk::ToggleButton::new();
+        swatch.add_css_class("status-swatch");
+        swatch.add_css_class(&format!("status-color-{i}"));
+        let number = i + 1;
+        let name = fl!("status-colour", number = number);
+        swatch.set_tooltip_text(Some(&name));
+        swatch.update_property(&[gtk::accessible::Property::Label(&name)]);
+        swatch.connect_toggled(glib::clone!(
+            #[weak] editor,
+            #[strong] chosen,
+            move |s| {
+                let class = format!("status-color-{i}");
+                if s.is_active() {
+                    chosen.set(i);
+                    editor.add_css_class(&class);
+                } else {
+                    editor.remove_css_class(&class);
+                }
+            }
+        ));
+        match &first {
+            Some(f) => swatch.set_group(Some(f)),
+            None => first = Some(swatch.clone()),
+        }
+        colors.append(&swatch);
+    }
+    if let Some(f) = first {
+        f.set_active(true);
+    }
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.append(&editor);
+    content.append(&colors);
+    dialog.set_extra_child(Some(&content));
+    text.grab_focus();
+    if dialog.choose_future(Some(&ui.window)).await != "ok" {
+        return None;
+    }
+    let b = text.buffer();
+    let written: String = b.text(&b.start_iter(), &b.end_iter(), false).trim().chars().take(STATUS_LENGTH as usize).collect();
+    (!written.is_empty()).then(|| (written, STATUS_COLORS[chosen.get()]))
+}
+
+type Audiences = glib::JoinHandle<serpents_core::Result<Option<Vec<StatusAudience>>>>;
+
+/// The account's lists may take a moment: they are got while the user writes.
+fn audiences(ui: &Rc<Ui>) -> Audiences {
+    let backend = ui.backend.clone();
+    glib::spawn_future_local(async move { backend.stories().supported()?.audiences().await })
+}
+
+/// Whom a status goes to: the account's lists and groups where it has some, else people.
+async fn pick_audience(ui: &Rc<Ui>, known: Audiences) -> Option<Vec<String>> {
+    let known = match known.await {
+        Ok(Ok(Some(known))) => known,
+        Ok(Ok(None)) => return pick_contacts(ui, &fl!("share-with"), &fl!("post"), true).await,
+        Ok(Err(e)) => {
+            log::warn!("audiences: {}", e.detail());
+            ui.toast(e.message());
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let dialog = adw::AlertDialog::new(Some(&fl!("share-with")), None);
+    dialog.add_response("cancel", &fl!("cancel"));
+    dialog.add_response("ok", &fl!("post"));
+    dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    dialog.set_response_enabled("ok", false);
+    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+    let rows: Rc<Vec<(String, gtk::CheckButton)>> = Rc::new(known.into_iter().map(|a| {
+        let people = fl!("audience-people", count = a.people);
+        let (name, about) = match a.kind {
+            AudienceKind::Mine => (fl!("my-status", stories = serpents_core::service::stories()), people),
+            AudienceKind::List => (a.name, people),
+            AudienceKind::Group => (a.name, fl!("audience-group", people = people.as_str())),
+        };
+        let check = gtk::CheckButton::new();
+        let row = adw::ActionRow::builder()
+            .title(glib::markup_escape_text(&name).as_str())
+            .subtitle(about)
+            .activatable_widget(&check)
+            // Nobody would see it.
+            .sensitive(a.people > 0)
+            .build();
+        row.add_prefix(&check);
+        list.append(&row);
+        (a.id, check)
+    }).collect());
+    for (_, check) in rows.iter() {
+        check.connect_toggled(glib::clone!(
+            #[weak] dialog,
+            #[weak] rows,
+            move |_| dialog.set_response_enabled("ok", rows.iter().any(|(_, c)| c.is_active()))
+        ));
+    }
+    dialog.set_extra_child(Some(&gtk::ScrolledWindow::builder().min_content_height(300).child(&list).build()));
+    if dialog.choose_future(Some(&ui.window)).await != "ok" {
+        return None;
+    }
+    let chosen: Vec<String> = rows.iter().filter(|(_, c)| c.is_active()).map(|(id, _)| id.clone()).collect();
+    (!chosen.is_empty()).then_some(chosen)
+}
+
 pub fn post_status(ui: &Rc<Ui>) {
     glib::spawn_future_local(glib::clone!(
         #[strong] ui,
         async move {
-            let Some(v) = form(&ui, &fl!("text-status"), &fl!("text-status-body"), &fl!("next"), &[(&fl!("status-text"), "")]).await else { return };
-            let text = v[0].clone();
-            if text.trim().is_empty() {
-                return;
-            }
-            let Some(audience) = pick_contacts(&ui, &fl!("share-with"), &fl!("post"), true).await else { return };
+            let known = audiences(&ui);
+            let Some((text, color)) = write_status(&ui).await else { return };
+            let Some(audience) = pick_audience(&ui, known).await else { return };
             ui.spawn(glib::clone!(
                 #[strong(rename_to = backend)] ui.backend,
-                async move { backend.stories().supported()?.post_text_status(&text, 0xFF1F_6F5C, audience).await }
-            ), |ui, _| ui.toast(fl!("status-posted")));
+                async move { backend.stories().supported()?.post_text_status(&text, color, audience).await }
+            ), |ui, _| ui.toast(fl!("status-posted", stories = serpents_core::service::stories())));
         }
     ));
 }
@@ -1236,24 +1647,29 @@ pub fn post_media_status(ui: &Rc<Ui>) {
             let filter = gtk::FileFilter::new();
             filter.add_mime_type("image/*");
             filter.add_mime_type("video/*");
-            let dialog = gtk::FileDialog::builder().title(fl!("status-media-title")).default_filter(&filter).build();
+            let dialog = gtk::FileDialog::builder().title(fl!("status-media-title", stories = serpents_core::service::stories())).default_filter(&filter).build();
             let Ok(file) = dialog.open_future(Some(&ui.window)).await else { return };
             let Some(path) = file.path() else { return };
-            let caption = form(&ui, &fl!("caption"), &fl!("caption-body"), &fl!("next"), &[(&fl!("caption"), "")])
-                .await
-                .map(|v| v[0].clone())
-                .filter(|c| !c.trim().is_empty());
-            let Some(audience) = pick_contacts(&ui, &fl!("share-with"), &fl!("post"), true).await else { return };
-            ui.toast(fl!("uploading-status"));
-            ui.spawn(glib::clone!(
-                #[strong(rename_to = backend)] ui.backend,
-                async move { backend.stories().supported()?.post_media_status(path, caption, audience).await }
-            ), |ui, _| {
-                ui.toast(fl!("status-posted"));
-                ui.sidebar.reload_status(ui);
-            });
+            post_media(&ui, path).await;
         }
     ));
+}
+
+/// Asks for the rest, and posts a photo or video.
+async fn post_media(ui: &Rc<Ui>, path: std::path::PathBuf) {
+    let known = audiences(ui);
+    let about = fl!("caption-body", stories = serpents_core::service::stories());
+    let Some(written) = form(ui, &fl!("caption"), &about, &fl!("next"), &[(&fl!("caption"), "")]).await else { return };
+    let caption = written.into_iter().next().filter(|c| !c.trim().is_empty());
+    let Some(audience) = pick_audience(ui, known).await else { return };
+    ui.toast(fl!("uploading-status", stories = serpents_core::service::stories()));
+    ui.spawn(glib::clone!(
+        #[strong(rename_to = backend)] ui.backend,
+        async move { backend.stories().supported()?.post_media_status(path, caption, audience).await }
+    ), |ui, _| {
+        ui.toast(fl!("status-posted", stories = serpents_core::service::stories()));
+        ui.sidebar.reload_status(ui);
+    });
 }
 
 // ------------------------------------------------------- composer extras
@@ -1492,7 +1908,24 @@ fn reached(ui: &Ui, m: &ChatMessage) -> std::collections::BTreeMap<Reached, Vec<
         by_state.entry(state).or_default().push((r.who.clone(), when));
     }
     let known = |jid: &str| receipts.iter().any(|r| store.same_person(&r.who, jid));
-    if ui.backend.store().kind_of(&m.key.chat) == ChatKind::Group {
+    let kind = store.kind_of(&m.key.chat);
+    if kind == ChatKind::Status {
+        // Seen or not, that is all there is to say.
+        let mut seen: Vec<(String, i64)> =
+            receipts.iter().filter(|r| r.played.max(r.read) > 0).map(|r| (r.who.clone(), r.played.max(r.read))).collect();
+        seen.dedup_by(|a, b| store.same_person(&a.0, &b.0));
+        let mut rest: Vec<(String, i64)> = Vec::new();
+        for to in store.status_audience(&m.key.id).unwrap_or_default() {
+            let members = if store.kind_of(&to) == ChatKind::Group { store.members_of(&to).unwrap_or_default() } else { vec![to] };
+            for who in members {
+                if !util::is_me(ui, &who) && !seen.iter().chain(&rest).any(|(w, _)| store.same_person(w, &who)) {
+                    rest.push((who, 0));
+                }
+            }
+        }
+        return [(Reached::Read, seen), (Reached::Sent, rest)].into_iter().filter(|(_, p)| !p.is_empty()).collect();
+    }
+    if kind == ChatKind::Group {
         for member in store.members_of(&m.key.chat).unwrap_or_default() {
             if !util::is_me(ui, &member) && !known(&member) {
                 by_state.entry(Reached::Sent).or_default().push((member, 0));
@@ -1509,6 +1942,11 @@ fn reached(ui: &Ui, m: &ChatMessage) -> std::collections::BTreeMap<Reached, Vec<
         by_state.entry(state).or_default().push((m.key.chat.clone(), 0));
     }
     by_state
+}
+
+/// How many have seen a status of ours.
+pub fn viewers(ui: &Ui, m: &ChatMessage) -> usize {
+    reached(ui, m).get(&Reached::Read).map_or(0, Vec::len)
 }
 
 pub fn message_info(ui: &Rc<Ui>, m: &ChatMessage) {
@@ -1542,13 +1980,16 @@ pub fn message_info(ui: &Rc<Ui>, m: &ChatMessage) {
 
     if m.key.from_me {
         for (state, people) in reached(ui, m) {
+            let status = ui.backend.store().kind_of(&m.key.chat) == ChatKind::Status;
             let state = match state {
+                Reached::Read if status => fl!("status-viewed-by"),
+                Reached::Sent if status => fl!("status-not-viewed"),
                 Reached::Played => fl!("message-info-played"),
                 Reached::Read => fl!("status-read"),
                 Reached::Delivered => fl!("status-delivered"),
                 Reached::Sent => fl!("message-info-waiting"),
             };
-            let title = if ui.backend.store().kind_of(&m.key.chat) == ChatKind::Group { format!("{state} · {}", people.len()) } else { state };
+            let title = if status || ui.backend.store().kind_of(&m.key.chat) == ChatKind::Group { format!("{state} · {}", people.len()) } else { state };
             let group = adw::PreferencesGroup::builder().title(title).build();
             for (who, when) in people {
                 group.add(&person(&who, &if when > 0 { util::format_time(when) } else { String::new() }));
@@ -1578,7 +2019,7 @@ pub fn message_info(ui: &Rc<Ui>, m: &ChatMessage) {
     view.add_top_bar(&adw::HeaderBar::new());
     view.set_content(Some(&page));
     adw::Dialog::builder()
-        .title(fl!("message-info"))
+        .title(if ui.backend.store().kind_of(&m.key.chat) == ChatKind::Status { fl!("my-status", stories = serpents_core::service::stories()) } else { fl!("message-info") })
         .content_width(420)
         .content_height(560)
         .child(&view)
@@ -2207,4 +2648,21 @@ pub fn manage_lists(ui: &Rc<Ui>) {
         }
     ));
     dialog.present(Some(&ui.window));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serpents_core::theme::Color;
+
+    #[test]
+    fn posted_texts_are_white() {
+        let css = include_str!("style.css");
+        for (i, c) in STATUS_COLORS.iter().enumerate() {
+            let c = Color::from_u32(*c);
+            assert_eq!(c.readable_text(), Color::rgb(255, 255, 255));
+            assert!(css.contains(&format!(".status-color-{i} {{ background: {c}; color: white; }}")), "{i}");
+        }
+        assert!(!css.contains(&format!(".status-color-{} ", STATUS_COLORS.len())));
+    }
 }

@@ -15,6 +15,9 @@ use crate::sync_card::SyncCard;
 
 pub struct Sidebar {
     pub root: adw::ToolbarView,
+    pub header: adw::HeaderBar,
+    /// The pages, at the bottom.
+    pub switcher: adw::ViewSwitcherBar,
     stack: adw::ViewStack,
     search: gtk::SearchEntry,
     pub sync: Rc<SyncCard>,
@@ -120,6 +123,14 @@ fn list() -> gtk::ListBox {
     l
 }
 
+/// Says that there is nothing in `list`: not a row, which one could click or select. It is
+/// shown for as long as there are no rows.
+fn nothing_in(list: &gtk::ListBox, title: &str, description: Option<&str>, icon: &str) {
+    let page = adw::StatusPage::builder().title(title).icon_name(icon).build();
+    page.set_description(description);
+    list.set_placeholder(Some(&page));
+}
+
 fn page_with_button(label: &str, action: &str, list: &gtk::ListBox) -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let button = gtk::Button::with_label(label);
@@ -137,6 +148,7 @@ impl Sidebar {
     /// Only with what `backend` can do.
     pub fn new(backend: &dyn Backend) -> Self {
         let header = adw::HeaderBar::new();
+        header.set_title_widget(Some(&adw::WindowTitle::new(crate::app_name(), "")));
         let new_menu = gio::Menu::new();
         new_menu.append(Some(&fl!("new-chat")), Some("app.new-chat"));
         let change_groups = backend.groups().is_some_and(|g| g.can_change_groups());
@@ -241,6 +253,7 @@ impl Sidebar {
             b.add_css_class("pill");
             call_buttons.append(&b);
         }
+        call_buttons.set_visible(backend.calls().is_some_and(|c| c.abilities().links));
         calls_page.append(&call_buttons);
         calls_page.append(&scrolled(&calls_box));
         if backend.calls().is_some() {
@@ -248,15 +261,15 @@ impl Sidebar {
         }
 
         let status_list = list();
-        let status_page = page_with_button(&fl!("post-text-status"), "app.post-status", &status_list);
-        let media_status = gtk::Button::with_label(&fl!("post-media-status"));
+        let status_page = page_with_button(&fl!("post-text-status", stories = serpents_core::service::stories()), "app.post-status", &status_list);
+        let media_status = gtk::Button::with_label(&fl!("post-media-status", stories = serpents_core::service::stories()));
         media_status.set_action_name(Some("app.post-media-status"));
         media_status.add_css_class("pill");
         media_status.set_margin_start(12);
         media_status.set_margin_end(12);
         status_page.insert_child_after(&media_status, status_page.first_child().as_ref());
         if backend.stories().is_some() {
-            stack.add_titled_with_icon(&status_page, Some("status"), &fl!("tab-status"), "radio-checked-symbolic");
+            stack.add_titled_with_icon(&status_page, Some("status"), &fl!("tab-status", stories = serpents_core::service::stories()), "radio-checked-symbolic");
         }
 
         let channel_list = list();
@@ -288,6 +301,8 @@ impl Sidebar {
 
         Self {
             root,
+            header,
+            switcher,
             stack,
             search,
             sync,
@@ -1045,9 +1060,7 @@ impl Sidebar {
         clear(&self.community_list);
         let communities: Vec<ChatSummary> = self.chats.borrow().iter().filter(|c| c.kind == ChatKind::Community).cloned().collect();
         if communities.is_empty() {
-            let empty = adw::StatusPage::builder().title(fl!("no-communities")).icon_name("system-users-symbolic").build();
-            let row = gtk::ListBoxRow::builder().child(&empty).activatable(false).selectable(false).build();
-            self.community_list.append(&row);
+            nothing_in(&self.community_list, &fl!("no-communities"), None, "system-users-symbolic");
         }
         let member_of: std::collections::HashSet<String> =
             self.chats.borrow().iter().filter(|c| c.kind == ChatKind::Group).map(|c| c.jid.clone()).collect();
@@ -1152,21 +1165,37 @@ impl Sidebar {
     /// Everyone with status updates, once each; a click shows theirs in turn.
     pub fn reload_status(&self, ui: &Rc<Ui>) {
         clear(&self.status_list);
-        let people = ui.backend.store().statuses_by_person(util::now()).unwrap_or_default();
+        let mut people = ui.backend.store().statuses_by_person(util::now()).unwrap_or_default();
+        let is_new = |p: &serpents_core::PersonStatuses| p.updates.iter().any(crate::status_view::is_new);
+        people.sort_by_key(|p| (!p.from_me, !is_new(p)));
         if people.is_empty() {
-            let empty = adw::StatusPage::builder().title(fl!("no-status-updates")).icon_name("radio-checked-symbolic").build();
-            self.status_list.append(&empty);
+            nothing_in(&self.status_list, &fl!("no-status-updates", stories = serpents_core::service::stories()), None, "radio-checked-symbolic");
         }
         for p in people {
-            let name = if p.from_me { fl!("my-status") } else { ui.backend.store().display_name(&p.who) };
+            let new = is_new(&p);
+            let state = p.updates.last().filter(|m| m.key.from_me).map(|m| m.status);
+            let name = if p.from_me { fl!("my-status", stories = serpents_core::service::stories()) } else { ui.backend.store().display_name(&p.who) };
             let newest = p.updates.last().map(|m| util::format_time(m.timestamp)).unwrap_or_default();
             let row = adw::ActionRow::builder()
                 .title(glib::markup_escape_text(&name).as_str())
-                .subtitle(fl!("status-updates", count = p.updates.len(), time = newest))
+                .subtitle(match state {
+                    Some(serpents_core::MessageStatus::Pending) => fl!("status-sending"),
+                    Some(serpents_core::MessageStatus::Failed) => fl!("status-not-sent"),
+                    _ => fl!("status-updates", count = p.updates.len(), time = newest),
+                })
                 .activatable(true)
                 .build();
             row.set_widget_name(&p.who);
-            row.add_prefix(&crate::avatars::avatar(ui, &p.who, &name, 40));
+            let ring = adw::Bin::builder().child(&crate::avatars::avatar(ui, &p.who, &name, 40)).valign(gtk::Align::Center).build();
+            ring.add_css_class("status-ring");
+            if new {
+                ring.add_css_class("new");
+                let mark = gtk::Label::new(Some(&fl!("status-new")));
+                mark.add_css_class("caption-heading");
+                mark.add_css_class("accent");
+                row.add_suffix(&mark);
+            }
+            row.add_prefix(&ring);
             self.status_list.append(&row);
         }
     }
@@ -1180,7 +1209,7 @@ impl Sidebar {
             move |_, channels| {
                 clear(&list);
                 if channels.is_empty() {
-                    list.append(&adw::StatusPage::builder().title(fl!("no-channels")).description(fl!("no-channels-hint")).icon_name("network-wireless-symbolic").build());
+                    nothing_in(&list, &fl!("no-channels"), Some(&fl!("no-channels-hint")), "network-wireless-symbolic");
                 }
                 for ch in channels {
                     let row = adw::ActionRow::builder()
@@ -1324,9 +1353,8 @@ fn section_row(text: &str) -> gtk::ListBoxRow {
 }
 
 fn clear(list: &gtk::ListBox) {
-    while let Some(child) = list.first_child() {
-        list.remove(&child);
-    }
+    // Not `nothing_in`'s page, which is a child as well.
+    list.remove_all();
 }
 
 fn chat_row(
@@ -1553,7 +1581,7 @@ pub fn search(ui: &Rc<Ui>) {
     let sidebar = &ui.sidebar;
     sidebar.stack.set_visible_child_name("chats");
     // In a narrow window, the search is on the other page.
-    ui.split.set_show_content(false);
+    ui.panes.set_show_content(false);
     sidebar.search_only(ui, chat.as_deref());
     sidebar.search.grab_focus();
     sidebar.search.select_region(0, -1);

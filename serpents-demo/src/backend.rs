@@ -57,6 +57,15 @@ pub fn tell(event: Event) {
     }
 }
 
+/// The call there was last.
+static CALL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The other person in the call turns their camera on or off.
+pub fn peer_camera(on: bool) {
+    let call_id = CALL.lock().map(|c| c.clone()).unwrap_or_default();
+    tell(Event::CallPeerVideo { call_id, video: if on { PeerVideo::On } else { PeerVideo::Off } });
+}
+
 impl Demo {
     /// With made-up chats in an empty data folder; `linked`: without asking
     /// for a code to be scanned first.
@@ -250,17 +259,34 @@ impl Inner {
         Ok(path)
     }
 
+    /// The call log, and the call's line in its chat.
+    fn call_line(&self, id: &str) {
+        self.emit(Event::CallsChanged);
+        let Ok(Some(call)) = self.store.call(id) else { return };
+        if let Ok(Some(line)) = self.store.message(&call.peer, &serpents_core::store::call_line_id(id)) {
+            self.emit(Event::NewMessage(line));
+            self.chat_changed(&call.peer);
+        }
+    }
+
     fn ring(self: &Arc<Self>, peer: &str, video: bool) -> Result<String> {
         let id = self.id("call");
         self.state().calls.insert(id.clone(), peer.to_string());
+        if let Ok(mut call) = CALL.lock() {
+            call.clone_from(&id);
+        }
         let group = self.store.kind_of(peer) == ChatKind::Group;
         self.store.upsert_call(&CallRecord { id: id.clone(), peer: peer.into(), from_me: true, video, group, result: CallResult::Ringing, timestamp: now(), duration: 0 })?;
-        self.emit(Event::CallsChanged);
-        for (after, words) in [(500, "Ringing…"), (2_000, "Connected")] {
+        self.call_line(&id);
+        for (after, phase) in [(500, CallPhase::Ringing), (2_000, CallPhase::Connected)] {
             let call_id = id.clone();
             self.later(after, move |me| {
                 if me.state().calls.contains_key(&call_id) {
-                    me.emit(Event::CallUpdate { call_id, text: words.into() });
+                    me.emit(Event::CallPhase { call_id: call_id.clone(), phase });
+                    if phase == CallPhase::Connected {
+                        let _ = me.store.finish_call(&call_id, CallResult::Connected, 0, true);
+                        me.call_line(&call_id);
+                    }
                 }
             });
         }
@@ -366,6 +392,9 @@ impl Backend for Demo {
         self.inner.store.set_reaction(&key.chat, &key.id, info::ME, emoji)?;
         self.inner.changed(&key.chat, &key.id);
         Ok(())
+    }
+    fn can_edit(&self, m: &ChatMessage) -> bool {
+        m.key.from_me && !m.revoked && matches!(m.content, Content::Text { .. }) && m.timestamp > now() - 86_400
     }
     async fn edit(&self, key: &MsgKey, new_text: &str) -> Result<()> {
         self.inner.store.replace_content(&key.chat, &key.id, &text(new_text), None)?;
@@ -738,14 +767,36 @@ impl Stickers for Demo {
         self.inner.emit(Event::StickersChanged);
         Ok(())
     }
-    async fn sticker_image(&self, _id: &str) -> Result<Vec<u8>> {
-        Err(Fault::StickerStore.into())
+    async fn sticker_image(&self, id: &str) -> Result<Vec<u8>> {
+        let number = id.strip_prefix("sticker:").and_then(|n| n.parse().ok()).ok_or(Fault::StickerStore)?;
+        Ok(pictures::sticker(number))
+    }
+    fn shares_packs(&self) -> bool {
+        true
+    }
+    fn pack_of_message(&self, key: &MsgKey) -> Option<String> {
+        let hash = self.inner.store.raw_message(&key.chat, &key.id).ok()??;
+        let hash = String::from_utf8(hash).ok()?;
+        content::packs().into_iter().find(|(_, s)| s.iter().any(|(r, _)| r.hash == hash)).map(|(p, _)| p.id)
+    }
+    fn pack_in_link(&self, link: &str) -> Option<String> {
+        let id = link.strip_prefix("https://example.org/stickers/")?;
+        content::packs().into_iter().find(|(p, _)| p.id == id).map(|(p, _)| p.id)
+    }
+    async fn look_at_pack(&self, id: &str) -> Result<StickerPackView> {
+        let (info, stickers) = content::packs().into_iter().find(|(p, _)| p.id == id).ok_or(Fault::StickerStore)?;
+        let installed = self.inner.store.sticker_packs()?.iter().any(|p| p.id == id);
+        Ok(StickerPackView { info: StickerPackInfo { installed, ..info }, stickers: stickers.into_iter().map(|(r, _)| r.hash).collect() })
     }
 }
 
 impl Demo {
-    fn post(&self, content: Content, file: Option<&str>) -> Result<()> {
+    fn post(&self, content: Content, file: Option<&str>, color: Option<u32>, audience: &[String]) -> Result<()> {
         let m = content::message(&self.inner.store, STORIES, &self.inner.id("story"), ME, now(), content);
+        if let Some(color) = color {
+            self.inner.store.set_note(&format!("color {}", m.key.id), &color.to_string())?;
+        }
+        self.inner.store.record_status(&m.key.id, audience)?;
         self.inner.store.insert_message(&m, file.map(str::as_bytes))?;
         self.inner.emit(Event::StatusesChanged);
         Ok(())
@@ -754,12 +805,44 @@ impl Demo {
 
 #[async_trait]
 impl Stories for Demo {
-    async fn post_text_status(&self, words: &str, _background_argb: u32, _audience: Vec<String>) -> Result<()> {
-        self.post(text(words), None)
+    async fn audiences(&self) -> Result<Option<Vec<StatusAudience>>> {
+        let list = |id: &str, name: &str, kind, people| StatusAudience { id: id.into(), name: name.into(), kind, people };
+        Ok(Some(vec![
+            list("list:mine", "", AudienceKind::Mine, 9),
+            list("list:family", "Family", AudienceKind::List, 3),
+            list("list:nobody", "Book club", AudienceKind::List, 0),
+            list(content::HIKING, "Hiking club", AudienceKind::Group, 6),
+        ]))
     }
-    async fn post_media_status(&self, path: PathBuf, caption: Option<String>, _audience: Vec<String>) -> Result<()> {
+    fn knows_viewers(&self) -> bool {
+        true
+    }
+    async fn status_viewed(&self, key: &MsgKey) -> Result<()> {
+        self.inner.store.raise_status(&key.chat, &key.id, MessageStatus::Played)?;
+        self.inner.emit(Event::StatusesChanged);
+        Ok(())
+    }
+    fn look(&self, key: &MsgKey) -> Option<StatusLook> {
+        let look = |text, colors, angle| Some(StatusLook { text, colors, angle, bold: false });
+        if let Some(color) = self.inner.store.note(&format!("color {}", key.id)).and_then(|c| c.parse().ok()) {
+            return look(0xFFFF_FFFF, vec![(0.0, color)], 0);
+        }
+        // The texts of others.
+        (!key.from_me).then(|| look(0xFFFF_FFFF, vec![(0.0, 0xFF1A_5FB4), (1.0, 0xFF61_3583)], 160))?
+    }
+    fn takes_reply(&self, key: &MsgKey) -> bool {
+        key.sender.as_deref() == Some("person:emma")
+    }
+    async fn reply_to_status(&self, key: &MsgKey, words: &str) -> Result<()> {
+        let to = key.sender.clone().ok_or(Fault::MessageGone)?;
+        self.inner.send(&to, text(words), None, None).map(|_| ())
+    }
+    async fn post_text_status(&self, words: &str, background_argb: u32, audience: Vec<String>) -> Result<()> {
+        self.post(text(words), None, Some(background_argb), &audience)
+    }
+    async fn post_media_status(&self, path: PathBuf, caption: Option<String>, audience: Vec<String>) -> Result<()> {
         let (width, height) = image::image_dimensions(&path).map_err(|e| Fault::StatusFile.with(e.to_string()))?;
-        self.post(Content::Image { caption, mime: "image/jpeg".into(), width, height, thumbnail: vec![], view_once: false, size: 0 }, Some(&path.to_string_lossy()))
+        self.post(Content::Image { caption, mime: "image/jpeg".into(), width, height, thumbnail: vec![], view_once: false, size: 0 }, Some(&path.to_string_lossy()), None, &audience)
     }
     async fn revoke_status(&self, id: &str) -> Result<()> {
         self.inner.store.delete_message(STORIES, id)?;
@@ -878,8 +961,26 @@ impl Usernames for Demo {
     }
 }
 
+/// The other person's camera: colours that move, until nobody looks any more.
+fn film(to: async_channel::Sender<RemoteVideoFrame>) {
+    std::thread::spawn(move || {
+        for n in 0u32.. {
+            let (width, height) = (320u32, 180u32);
+            let data = (0..width * height).flat_map(|i| [(i % width + n) as u8, (i / width) as u8, 160, 255]).collect();
+            let frame = RemoteVideoFrame { picture: VideoData::Rgba { width, height, data }, orientation: 0, sender: None };
+            if to.send_blocking(frame).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
 #[async_trait]
 impl Calls for Demo {
+    fn abilities(&self) -> serpents_core::backend::CallAbilities {
+        serpents_core::backend::CallAbilities { groups: true, links: true, reactions: true, invites: true, one_way_video: true, raw_video: true }
+    }
     async fn create_call_link(&self, _video: bool) -> Result<String> {
         Ok("https://example.org/call/demo".into())
     }
@@ -896,9 +997,12 @@ impl Calls for Demo {
         Ok(())
     }
     async fn call_control(&self, call_id: &str, control: CallControl) -> Result<()> {
+        if let CallControl::ReceiveVideo(to) | CallControl::StartVideo(VideoEndpoints { incoming: to, .. }) = &control {
+            film(to.clone());
+        }
         if matches!(control, CallControl::Hangup | CallControl::Reject) && self.inner.state().calls.remove(call_id).is_some() {
             self.inner.store.finish_call(call_id, CallResult::Connected, 3, false)?;
-            self.inner.emit(Event::CallsChanged);
+            self.inner.call_line(call_id);
             self.inner.emit(Event::CallEnded { call_id: call_id.into(), reason: "ended".into() });
         }
         Ok(())

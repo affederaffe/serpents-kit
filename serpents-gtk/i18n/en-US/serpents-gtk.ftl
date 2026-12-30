@@ -104,6 +104,7 @@ gif-badge = GIF
 larger-view = Larger view
 
 ## prefs.rs
+general = General
 privacy = Privacy
 who-can-see-my-info = Who can see my personal info
 who-can-see-my-info-description = Stored on { $service }’s servers and applied to all your devices.
@@ -118,9 +119,8 @@ default-message-timer-subtitle = Applies to new chats you start
 default-timer-saved = Default timer saved
 blocked-contacts = Blocked contacts
 loading = Loading…
-app-privacy = { $app } privacy
 what-app-sends = What { $app } sends
-what-app-sends-description = Saved locally. Changes apply after restarting { $app }.
+what-app-sends-description = Only on this computer. Changes apply after restarting { $app }.
 show-online = Show me as online
 show-online-subtitle = Send “online” while the { $app } window is focused
 send-read-receipts = Send read receipts
@@ -168,10 +168,22 @@ tab-chats = Chats
 new-call-link = New call link
 join-call-link = Join call link
 tab-calls = Calls
-post-text-status = Post text status
-post-media-status = Post photo or video status
-status-media-title = Photo or video for your status
-tab-status = Status
+post-text-status = { $stories ->
+    [yes] Post text story
+   *[no] Post text status
+    }
+post-media-status = { $stories ->
+    [yes] Post photo or video story
+   *[no] Post photo or video status
+    }
+status-media-title = { $stories ->
+    [yes] Photo or video for your story
+   *[no] Photo or video for your status
+    }
+tab-status = { $stories ->
+    [yes] Stories
+   *[no] Status
+    }
 follow-channel = Follow a channel
 tab-channels = Channels
 tab-communities = Communities
@@ -182,16 +194,43 @@ recent-calls = Recent
 # In the call list: a group that was left and deleted
 unknown-group = Unknown group
 no-calls = No calls yet.
-no-status-updates = No status updates
-my-status = My status
+no-status-updates = { $stories ->
+    [yes] No stories
+   *[no] No status updates
+    }
+my-status = { $stories ->
+    [yes] My story
+   *[no] My status
+    }
 status-updates =
     { $count ->
         [one] { $count } update · { $time }
        *[other] { $count } updates · { $time }
     }
-previous-status = Previous status
-next-status = Next status
-delete-status-confirm = Delete this status?
+# Beside a person's picture
+status-new = New
+previous-status = { $stories ->
+    [yes] Previous story
+   *[no] Previous status
+    }
+next-status = { $stories ->
+    [yes] Next story
+   *[no] Next status
+    }
+delete-status-confirm = { $stories ->
+    [yes] Delete this story?
+   *[no] Delete this status?
+    }
+status-viewers =
+    { $count ->
+        [0] No views yet
+        [one] { $count } view
+       *[other] { $count } views
+    }
+status-viewed-by = Viewed
+status-not-viewed = Not viewed yet
+status-reply-to = Reply to { $name }
+status-reply-sent = Reply sent
 delete-status-body = It is deleted for everyone who received it.
 no-channels = No channels
 no-channels-hint = Follow a channel with its invite link.
@@ -270,6 +309,14 @@ remove = Remove
 removed = Removed
 added = Added
 sticker-pack-added = Sticker pack added
+sticker-pack-removed = Sticker pack removed
+sticker-pack = Sticker pack
+sticker-pack-view = View sticker pack
+sticker-pack-add = Add to my stickers
+sticker-pack-remove = Remove from my stickers
+sticker-pack-gone = This pack can’t be shown
+sticker-pack-link = Link to a sticker pack
+sticker-pack-link-wrong = This isn’t a link to a sticker pack
 
 ## util.rs
 # strftime formats (GLib): message times today and on other days
@@ -348,9 +395,13 @@ incoming-call-title = { $group ->
 }
 decline = Decline
 mute = Mute
+unmute-microphone = Unmute
+call-enlarge = Show large
 camera = Camera
 share-screen = Share screen
 raise-hand = Raise hand
+call-ringing = Ringing…
+call-reconnecting = Connection lost. Reconnecting…
 call-peer-camera-off = Camera off
 call-peer-video-paused = Video paused
 call-peer-video-waiting = Waiting for video…
@@ -363,6 +414,7 @@ end-call = End call
 require-approval-to-join = Require approval to join
 add-to-call = Add to call
 invite = Invite
+screen-share-ended = Screen sharing has ended
 screen-capture-failed = Your computer couldn’t share the screen.
 wants-to-join = { $name } wants to join
 deny = Deny
@@ -371,17 +423,42 @@ switch-to-video = Switch to video?
 switch-to-video-body = The other person wants to turn on video.
 not-now = Not now
 turn-on-camera = Turn on camera
-text-status = Text status
-text-status-body = Disappears after 24 hours. You choose exactly who can see it.
-status-text = Status text
+text-status = { $stories ->
+    [yes] Text story
+   *[no] Text status
+    }
+text-status-body = Disappears after 24 hours. You choose who can see it.
+status-colour = Background { $number }
+status-text = { $stories ->
+    [yes] Story text
+   *[no] Status text
+    }
 share-with = Share with
+audience-people =
+    { $count ->
+        [one] { $count } person
+       *[other] { $count } people
+    }
+audience-group = Group · { $people }
 post = Post
-status-posted = Status posted
+status-posted = { $stories ->
+    [yes] Story posted
+   *[no] Status posted
+    }
 caption = Caption
-caption-body = Optional text shown with your status.
-uploading-status = Uploading status…
+caption-body = { $stories ->
+    [yes] Optional text shown with your story.
+   *[no] Optional text shown with your status.
+    }
+uploading-status = { $stories ->
+    [yes] Uploading story…
+   *[no] Uploading status…
+    }
 delete = Delete
-status-deleted = Status deleted for everyone who received it
+status-deleted = { $stories ->
+    [yes] Story deleted for everyone who received it
+   *[no] Status deleted for everyone who received it
+    }
 share-contact = Share contact
 send = Send
 phone-number = Phone number
@@ -475,6 +552,7 @@ list-renamed = List renamed
 list-deleted = List deleted
 
 ## chat_view.rs
+back = Back
 chat-info = Chat info
 attach-media = Photo or video
 attach-view-once = View-once photo or video
@@ -491,9 +569,10 @@ emoji = Emoji
 stickers = Stickers
 type-a-message = Type a message
 record-voice-message = Record voice message
+discard-recording = Stop and discard the recording
+recording-discarded = Recording discarded
 jump-to-newest = Jump to the newest message
 empty-state = Select a chat to start messaging.
-chat = Chat
 disappearing-messages-subtitle = Disappearing messages: { $timer }
 # $activity is "typing" or "recording"
 activity = { $activity ->
@@ -514,11 +593,13 @@ activity-many = { $activity ->
 }
 online = online
 last-seen = last seen { $time }
-editing-message = Editing message
-sending = Sending…
+edit-message = Edit message
 could-not-open-file = Couldn’t open the file.
 could-not-open = No app could open this.
 drop-to-attach = Drop files here to attach them
+# Name of a pasted picture's file; the date follows
+pasted-picture = Picture
+paste-failed = Couldn’t paste the picture.
 drop-only-files = Only files on this computer can be sent.
 tray-remove = Don’t send this file
 cannot-record = Can’t record. Check your microphone.
@@ -656,7 +737,7 @@ customize-theme = Edit a copy
 export-theme = Save as theme file…
 delete-theme = Delete theme
 delete-theme-question = Delete “{ $name }”?
-delete-theme-body = If { $app } uses it, { $app } goes back to the system’s colours.
+delete-theme-body = Other apps that share your themes with { $app } lose it, too. Where it was in use, the system’s colours come back.
 theme-files = Theme files
 theme-imported = Theme loaded
 theme-exported = Theme saved
@@ -673,6 +754,8 @@ more-colors = More colours
 more-colors-subtitle = Set exactly instead of derived from the two above
 colored-icons = Coloured icons
 colored-icons-subtitle = And a colour of its own for each person’s name and messages
+contrast-links = High-contrast links
+contrast-links-subtitle = In the colour that is easiest to read on each message, instead of the primary colour
 your-messages = Your messages
 your-messages-text = Text of your messages
 others-messages = Other people’s messages

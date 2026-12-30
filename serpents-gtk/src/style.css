@@ -1,9 +1,5 @@
-/* Message bubbles. Colours come from libadwaita's variables, so they follow
-   the system accent colour and light/dark style. */
-
-.bubble.outgoing {
-  background-color: color-mix(in srgb, var(--accent-bg-color) 18%, var(--view-bg-color));
-}
+/* Colours come from libadwaita's variables, so they follow the system accent colour and
+   the light or dark style; those of messages, and what themes change, are in theme/. */
 
 /* Hover-only controls beside a bubble: react, reply, edit, the menu. Visible
    while their popover is open. */
@@ -150,6 +146,47 @@ row:hover .msg-hover,
 .status-text {
   font-size: 1.6em;
   padding: 24px 80px;
+}
+.status-reply {
+  margin: 4px 18px 18px;
+  color: white;
+  background-color: rgb(255 255 255 / 0.12);
+}
+/* A person's picture in the list: a ring around it if something is new. */
+.status-ring {
+  padding: 3px;
+  border-radius: 999px;
+}
+.status-ring.new {
+  box-shadow: inset 0 0 0 2px var(--accent-bg-color);
+}
+/* A text for others is written on the colour it will have. */
+.status-editor {
+  border-radius: 12px;
+}
+.status-editor textview,
+.status-editor textview text {
+  color: inherit;
+  background: none;
+  font-size: 1.15em;
+}
+/* STATUS_COLORS in dialogs.rs. */
+.status-color-0 { background: #1a5fb4; color: white; }
+.status-color-1 { background: #1f6f5c; color: white; }
+.status-color-2 { background: #613583; color: white; }
+.status-color-3 { background: #a51d2d; color: white; }
+.status-color-4 { background: #b03d00; color: white; }
+.status-color-5 { background: #63452c; color: white; }
+.status-color-6 { background: #3d3846; color: white; }
+.status-swatch {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 999px;
+}
+.status-swatch:checked {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
 }
 .lightbox-nav {
   min-width: 44px;
@@ -329,6 +366,46 @@ dialog.lightbox-dialog floating-sheet {
   outline-offset: -2px;
 }
 
+/* As strong as the buttons in the accent colour, with the text and icon seen best on it
+   (libadwaita has red on a pale red). */
+button.destructive-action:not(.flat) {
+  background-color: var(--destructive-bg-color);
+  color: var(--destructive-fg-color);
+}
+button.destructive-action:not(.flat):hover {
+  background-image: image(alpha(currentColor, 0.1));
+}
+button.destructive-action:not(.flat):active {
+  background-image: image(alpha(black, 0.2));
+}
+
+/* Recording a voice message: the microphone glows, and the sound is where the text was. */
+button.recording {
+  color: var(--destructive-fg-color);
+  background: var(--destructive-bg-color);
+  animation: recording 1.6s ease-in-out infinite;
+}
+@keyframes recording {
+  /* Darker, not lighter: the icon is white. */
+  50% { background: color-mix(in srgb, var(--destructive-bg-color) 75%, black); }
+}
+.recording-box {
+  padding: 6px 12px;
+}
+
+/* A message being edited: the rest is dark (drawn in edit_bubble.rs, with the arrow in
+   this colour), and a bubble with its text points at it. */
+.edit-shade {
+  color: var(--popover-bg-color);
+}
+.edit-card {
+  color: var(--popover-fg-color);
+  background: var(--popover-bg-color);
+  border-radius: 24px;
+  padding: 6px;
+  box-shadow: 0 2px 12px alpha(black, 0.35);
+}
+
 /* The message being replied to: framed in the list and quoted above the composer. */
 .bubble.replying {
   outline: 2px solid var(--accent-color);
@@ -414,6 +491,18 @@ button.call-line {
 .call-video-note {
   color: white;
   opacity: 0.8;
+}
+
+/* Close together, so that the call's window can be narrow. */
+.call-reactions > button,
+.call-reactions > menubutton > button {
+  min-width: 24px;
+  padding: 4px 5px;
+}
+
+/* Muted: nobody hears us. */
+button.call-mute:checked image {
+  color: var(--error-color);
 }
 
 .call-name-chip {
@@ -647,7 +736,7 @@ window.spacious popover.menu modelbutton {
   border: 2px dashed var(--accent-color);
   border-radius: 18px;
   background-color: color-mix(in srgb, var(--accent-bg-color) 14%, var(--window-bg-color));
-  color: var(--accent-color);
+  color: var(--window-fg-color);
 }
 
 /* Files that go with the next message. */

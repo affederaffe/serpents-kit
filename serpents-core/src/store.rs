@@ -1289,6 +1289,20 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// What was still being sent when the app ended has failed. (Without its original:
+    /// that is kept once it is sent.)
+    pub fn fail_unsent(&self) -> Result<()> {
+        diesel::update(messages::table)
+            .filter(messages::from_me.eq(true))
+            .filter(messages::status.eq(MessageStatus::Pending as i32))
+            .filter(messages::raw.is_null())
+            .filter(messages::body.not_like("{\"content\":{\"Info\":%"))
+            .filter(messages::body.not_like("{\"content\":{\"Call\":%"))
+            .set(messages::status.eq(MessageStatus::Failed as i32))
+            .execute(&mut *self.db())?;
+        Ok(())
+    }
+
     /// The same for the messages of ours before `id`, except calls and those
     /// not sent (yet). Returns which changed.
     pub fn raise_status_before(&self, chat: &str, id: &str, status: MessageStatus) -> Result<Vec<String>> {

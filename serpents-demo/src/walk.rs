@@ -35,8 +35,19 @@ fn check(what: &str, ok: bool) {
     if ok { eprintln!("ok      {what}") } else { fail(what) }
 }
 
+pub enum Walk {
+    /// With all optional features.
+    All,
+    /// Without any.
+    Plain,
+    /// From the linking on.
+    Link,
+    /// Only how the app ends during a call.
+    End,
+}
+
 /// Begins once the window is there, and ends the app.
-pub fn start(all: bool, link: bool) {
+pub fn start(what: Walk) {
     glib::log_set_writer_func(|level, fields| {
         let field = |key: &str| fields.iter().find(|f| f.key() == key).and_then(|f| f.value_str()).unwrap_or_default();
         // The walk's bus has no service for notifications, and its screen no
@@ -48,10 +59,18 @@ pub fn start(all: bool, link: bool) {
         glib::LogWriterOutput::Handled
     });
     glib::spawn_future_local(async move {
-        if link { linking().await } else { walk(all).await }
+        match what {
+            Walk::All => walk(true).await,
+            Walk::Plain => walk(false).await,
+            Walk::Link => linking().await,
+            Walk::End => end_in_a_call().await,
+        }
         let failures = FAILURES.lock().unwrap().len();
         eprintln!("{failures} failed");
-        command("quit", None);
+        // The last one closed its window.
+        if !matches!(what, Walk::End) {
+            command("quit", None);
+        }
     });
 }
 
@@ -158,6 +177,72 @@ async fn dialog(what: &str, text: &str, open: impl FnOnce()) {
     close_dialogs().await;
 }
 
+/// The pages of the settings.
+/// Each theme in the light and the dark style. (What GTK says about a style file counts as a
+/// failure, too.)
+async fn themes() {
+    // One that says everything there is to say, to be tried with the others.
+    let folder = std::path::PathBuf::from(std::env::var_os("DEMO_DATA_DIR").expect("its folder")).join("themes");
+    let full = "name = 'Everything'\ncolored_icons = true\ncontrast_links = true\n[colors]\nprimary = '#813d9c'\nsecondary = '#26a269'\nincoming = '#fdf6d880'\noutgoing_text = '#ffff00'\nchat_background = '#ddeedd'\n[dark]\noutgoing = '#1a3a5c'\n";
+    check("a theme of one's own", std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(folder.join("everything.toml"), full)).is_ok());
+    let lemon = "name = 'Lemon'\ncolored_icons = true\n[colors]\nprimary = '#f6d32d'\n";
+    check("and a light one", std::fs::write(folder.join("lemon.toml"), lemon).is_ok());
+    command("preferences", None);
+    pause(700).await;
+    let (w, settings) = (window(), window_dialog());
+    let settings = &settings;
+    all_of::<adw::ViewStack>(settings).into_iter().next().expect("the pages").set_visible_child_name("appearance");
+    check("the page of themes", shows(settings, "Everything").await);
+    let choice = |class: &str| all_of::<gtk::CheckButton>(settings).into_iter().find(|c| c.has_css_class(class)).expect("a style");
+    let numbers = || -> Vec<gdk::RGBA> { all_of::<gtk::Label>(&w).iter().filter(|l| l.has_css_class("unread-badge")).map(|l| l.color()).collect() };
+    let (black, white) = (gdk::RGBA::BLACK, gdk::RGBA::WHITE);
+    for style in ["dark", "light"] {
+        choice(style).set_active(true);
+        for (name, text) in [("Vivid", white), ("Teal", white), ("Ocean", white), ("Grape", white), ("Sunset", white), ("Everything", white), ("Lemon", black), ("System colours", white)] {
+            let row = all_of::<adw::ActionRow>(settings).into_iter().find(|r| r.title() == name);
+            let Some(check_button) = row.and_then(|r| r.activatable_widget()).and_downcast::<gtk::CheckButton>() else {
+                fail(format!("no theme {name}"));
+                continue;
+            };
+            check_button.set_active(true);
+            pause(150).await;
+            let seen = numbers();
+            let right = |c: &gdk::RGBA| *c == text;
+            check(&format!("{name}, {style}: {seen:?}"), !seen.is_empty() && seen.iter().all(right));
+        }
+    }
+    choice("system").set_active(true);
+    close_dialogs().await;
+}
+
+async fn settings(all: bool) {
+    let folder = std::path::PathBuf::from(std::env::var_os("DEMO_DATA_DIR").expect("its folder")).join("themes");
+    command("preferences", None);
+    pause(700).await;
+    let settings = window_dialog();
+    let stack = all_of::<adw::ViewStack>(&settings).into_iter().next().expect("the pages");
+    let pages: Vec<String> = stack.pages().iter::<glib::Object>().flatten().filter_map(|p| p.downcast::<adw::ViewStackPage>().ok()?.name()).map(|n| n.to_string()).collect();
+    check(&format!("pages {pages:?}"), pages.starts_with(&["general".into(), "privacy".into(), "appearance".into()]));
+    stack.set_visible_child_name("privacy");
+    // One page for what the app sends and for what the account shows.
+    let both = shows(&settings, "Send read receipts").await && shows(&settings, "Blocked contacts").await;
+    check("one privacy page", both && label(&settings, "Last seen").is_some() == all);
+    picture("settings privacy").await;
+    stack.set_visible_child_name("appearance");
+    check("the themes", shows(&settings, "Vivid").await);
+    let edit = all_of::<gtk::Button>(&settings).into_iter().find(|b| b.tooltip_text().is_some_and(|t| t == "Edit a copy")).expect("a theme to edit");
+    edit.emit_clicked();
+    pause(700).await;
+    let editor = window_dialog();
+    let links = all_of::<adw::SwitchRow>(&editor).into_iter().find(|r| r.title() == "High-contrast links").expect("the links");
+    check("Vivid's links", links.is_active());
+    button(&editor, "Save").expect("a button to save").emit_clicked();
+    pause(500).await;
+    let file = folder.join("vivid-copy.toml");
+    check("the copy is a file", std::fs::read_to_string(file).is_ok_and(|t| t.contains("contrast_links = true")) && shows(&settings, "Vivid (copy)").await);
+    close_dialogs().await;
+}
+
 /// Saves what the window shows in the folder `DEMO_PICTURES`, if it is set.
 async fn picture(name: &str) {
     picture_of(&window(), name).await;
@@ -214,7 +299,26 @@ async fn linking() {
     crate::backend::tell(serpents_core::Event::MediaSync { files: 120, all: 120, done: true });
     pause(2_800).await;
     check("and the card goes", bar().is_none());
+    check("unread numbers, coloured theme", unread(&w));
     picture("vivid chat list").await;
+    open("person:carla", "Wrong chat").await;
+    write(&w, "Our links: https://example.org/tickets and more").await;
+    let on_red_or_blue = |b: &gtk::Button| all_of::<gtk::Image>(b).first().map(|i| (i.color().red(), i.color().green(), i.color().blue()));
+    // Not its preview in the chat list.
+    let message = |text: &str| all_of::<gtk::Label>(&w).into_iter().find(|l| l.is_selectable() && l.text().contains(text));
+    check("the send icon is white on blue", button(&w, "-send-").and_then(|b| on_red_or_blue(&b)) == Some((1.0, 1.0, 1.0)));
+    check("messages of others are black", message("Wrong chat, sorry").is_some_and(|l| l.color() == gdk::RGBA::BLACK));
+    check("as our own messages are", message("Our links").is_some_and(|l| l.color() == gdk::RGBA::WHITE));
+    let microphone = button(&w, "audio-input-microphone").expect("the microphone");
+    if std::env::var_os("SERPENTS_MICROPHONE").is_some() {
+        microphone.emit_clicked();
+        pause(1_500).await;
+        check("the microphone is white on red", on_red_or_blue(&microphone) == Some((1.0, 1.0, 1.0)));
+        picture("vivid recording").await;
+        button(&w, "user-trash").expect("a button to discard it").emit_clicked();
+        pause(700).await;
+    }
+    picture("vivid links").await;
 
     // Unlinked: the connection ends first, which is not worth a word.
     let lost = || label(&w, "lost. Reconnecting").is_some();
@@ -231,17 +335,70 @@ async fn linking() {
 
 /// In the narrowest window, and with messages of long words, the buttons in the
 /// title bar are all there.
+/// The times that share a corner with a text: how many stand beside the last line and
+/// how many below it. Neither they nor blank space can be selected with the text.
+fn times(w: &adw::ApplicationWindow) -> (usize, usize) {
+    let (mut beside, mut below) = (0, 0);
+    for both in all_of::<gtk::Widget>(w).into_iter().filter(|b| b.type_().name() == "KitTimedText") {
+        let text = both.first_child().and_downcast::<gtk::Label>().expect("the text");
+        let time = both.last_child().expect("the time");
+        let words = text.text();
+        if words.trim_end() != words || words.contains('\u{FFFC}') {
+            fail(format!("blank space after {words:?}"));
+        }
+        if all_of::<gtk::Label>(&time).iter().any(|l| l.is_selectable()) {
+            fail(format!("the time of {words:?} can be selected"));
+        }
+        let (Some(at), Some(all)) = (time.compute_bounds(&both), text.compute_bounds(&both)) else { continue };
+        if both.width() == 0 {
+            continue;
+        }
+        if at.y() >= all.y() + all.height() {
+            below += 1;
+            continue;
+        }
+        beside += 1;
+        let layout = text.layout();
+        let mut lines = layout.iter();
+        while lines.next_line() {}
+        let (_, line) = lines.line_extents();
+        let end = text.layout_offsets().0 + (line.x() + line.width()) / gtk::pango::SCALE;
+        if end as f32 > at.x() {
+            fail(format!("the time covers the end of {words:?}"));
+        }
+    }
+    (beside, below)
+}
+
 async fn narrow(w: &adw::ApplicationWindow) {
     open("person:hugo", "Happy birthday").await;
     let list = label(w, "Happy birthday").and_then(|l| l.ancestor(gtk::ScrolledWindow::static_type())).and_downcast::<gtk::ScrolledWindow>().expect("the messages");
     let size = (w.width(), w.height());
+    // Both sides stay as they are: building their rows anew takes long.
+    let panes = all_of::<gtk::Widget>(w).into_iter().find(|p| p.type_().name() == "KitPanes").expect("the two panes");
+    let rows = || all_of_hidden::<gtk::Label>(&panes).into_iter().filter(|l| l.has_css_class("heading") || l.is_selectable()).collect::<Vec<_>>();
+    pause(1_500).await;
+    let before = rows();
+    let typing = || gtk::prelude::GtkWindowExt::focus(w).is_some_and(|f| f.is::<gtk::TextView>() && f.is_mapped());
+    all_of::<gtk::TextView>(w).into_iter().find(|t| t.is_editable()).expect("the text box").grab_focus();
     w.set_default_size(360, size.1);
     pause(700).await;
     check("narrow", w.width() <= 400);
+    check("only the chat", label(w, "Hiking club").is_none());
+    check("whoever types goes on typing", typing());
+    let after = rows();
+    let anew = before.iter().filter(|l| !after.contains(l)).map(|l| l.text().chars().take(25).collect::<String>()).collect::<Vec<_>>();
+    if !anew.is_empty() {
+        fail(format!("rows built anew: {anew:?}"));
+    }
+    check("the same rows", before.len() > 10);
     let adj = list.vadjustment();
+    let mut placed = (0, 0);
     for step in 0..30 {
         adj.set_value(f64::from(step) * adj.page_size() * 0.7);
         pause(120).await;
+        let (beside, below) = times(w);
+        placed = (placed.0 + beside, placed.1 + below);
         for row in all_of::<gtk::Box>(w).into_iter().filter(|b| b.has_css_class("message-row")) {
             let least = row.measure(gtk::Orientation::Horizontal, -1).0;
             if least > 340 {
@@ -256,18 +413,33 @@ async fn narrow(w: &adw::ApplicationWindow) {
             fail("buttons outside the window");
         }
     }
+    check("times beside and below the text", placed.0 > 0 && placed.1 > 0);
     // The chat list, also with many lists of one's own.
-    let split = all_of::<adw::NavigationSplitView>(w).into_iter().next().expect("the two panes");
-    let filters = split.sidebar().and_then(|s| all_of_hidden::<adw::ToggleGroup>(&s).into_iter().next()).expect("the filters");
+    let filters = all_of_hidden::<adw::ToggleGroup>(&panes).into_iter().next().expect("the filters");
     let more: Vec<adw::Toggle> = (0..12).map(|n| adw::Toggle::builder().label(format!("A list {n}")).build()).collect();
     more.iter().for_each(|t| filters.add(t.clone()));
-    split.set_show_content(false);
+    button(w, "go-previous").expect("the way back").emit_clicked();
     pause(700).await;
-    check("the chat list, too", outside(w) == 0 && label(w, "Hiking club").is_some());
+    check("the chat list, too", outside(w) == 0 && label(w, "Hiking club").is_some() && button(w, "go-previous").is_none());
+    check("the keyboard is there, too", gtk::prelude::GtkWindowExt::focus(w).is_some_and(|f| f.is_mapped()));
     picture("narrow chat list").await;
+    panes.set_property("show-content", true);
+    pause(700).await;
+    check("the chat again", label(w, "Hiking club").is_none() && button(w, "go-previous").is_some());
+    let keys = panes.observe_controllers().iter::<glib::Object>().flatten().find_map(|c| c.downcast::<gtk::EventControllerKey>().ok()).expect("the keys");
+    check("Escape is a way back, too", keys.emit_by_name::<bool>("key-pressed", &[&gtk::glib::translate::IntoGlib::into_glib(gdk::Key::Escape), &0u32, &gdk::ModifierType::empty()]));
+    pause(700).await;
+    check("back in the list", label(w, "Hiking club").is_some());
     more.iter().for_each(|t| filters.remove(t));
-    w.set_default_size(size.0, size.1);
-    pause(500).await;
+    for _ in 0..20 {
+        w.set_default_size(size.0, size.1);
+        pause(300).await;
+        if w.width() > 700 {
+            break;
+        }
+    }
+    pause(300).await;
+    check("wide again", w.width() > 700 && button(w, "go-previous").is_none() && label(w, "Hiking club").is_some());
 }
 
 /// How many of the title bars' buttons are not in the window.
@@ -355,6 +527,54 @@ async fn drop_files(w: &adw::ApplicationWindow) {
     pause(700).await;
     check("sent, with the text", sent("Tickets for the ferry.pdf") && sent("For Saturday") && !sent("Route.txt"));
     check("nothing waits any more", waits().is_empty() && text.buffer().char_count() == 0);
+    // Pasted files wait, too; text is still pasted as text.
+    let paste = |value: glib::Value| {
+        w.clipboard().set_content(Some(&gdk::ContentProvider::for_value(&value))).expect("the clipboard");
+        text.grab_focus();
+        text.emit_paste_clipboard();
+    };
+    paste(gdk::FileList::from_array(&files).to_value());
+    pause(500).await;
+    check("pasted files", waits().len() == 2 && text.buffer().char_count() == 0);
+    while let Some(first) = waits().first() {
+        button(first, "window-close").expect("its button").emit_clicked();
+        pause(100).await;
+    }
+    pause(200).await;
+    let red = gdk::MemoryTexture::new(2, 2, gdk::MemoryFormat::R8g8b8, &glib::Bytes::from_static(&[200, 0, 0, 200, 0, 0, 200, 0, 0, 200, 0, 0]), 6);
+    let red = red.upcast::<gdk::Texture>().to_value();
+    paste(red.clone());
+    pause(700).await;
+    check("a pasted picture", waits().len() == 1 && label(w, "Picture 20").is_some());
+    picture("pasted").await;
+    button(&waits()[0], "window-close").expect("its button").emit_clicked();
+    // The text box's own menu, opened as a right click does.
+    let clicks: Vec<gtk::GestureClick> = text.observe_controllers().iter::<glib::Object>().flatten().filter_map(|c| c.downcast().ok()).collect();
+    let click = clicks.into_iter().find(|c| c.button() == 3 && c.propagation_phase() == gtk::PropagationPhase::Capture).expect("the right click");
+    // (This screen forgets a clipboard soon that nobody asked for with a key.)
+    glib::source::idle_add_local_full(glib::Priority::HIGH_IDLE, glib::clone!(
+        #[strong] w,
+        move || {
+            w.clipboard().set_content(Some(&gdk::ContentProvider::for_value(&red))).expect("the clipboard");
+            glib::ControlFlow::Break
+        }
+    ));
+    click.emit_by_name::<()>("pressed", &[&1i32, &5f64, &5f64]);
+    text.activate_action("menu.popup", None).expect("its menu");
+    pause(500).await;
+    let entry = all_of_hidden::<gtk::Label>(&text).into_iter().find(|l| l.text() == "Paste" || l.text() == "_Paste");
+    check("its menu pastes pictures", entry.is_some_and(|e| e.is_mapped() && e.is_sensitive()));
+    all_of::<gtk::Popover>(&text).iter().for_each(|p| p.popdown());
+    pause(200).await;
+    paste("only words".to_value());
+    pause(400).await;
+    let buffer = text.buffer();
+    check("pasted text", waits().is_empty() && buffer.text(&buffer.start_iter(), &buffer.end_iter(), false) == "only words");
+    buffer.set_text("");
+    paste(gdk::FileList::from_array(&[gio::File::for_uri("https://example.org/a.png")]).to_value());
+    pause(400).await;
+    check("a link is not a file", waits().is_empty());
+    buffer.set_text("");
     // Also without a word.
     throw(&files[..1]);
     pause(300).await;
@@ -363,6 +583,39 @@ async fn drop_files(w: &adw::ApplicationWindow) {
     check("sent alone", sent("Route.txt") && waits().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
     pause(300).await;
+}
+
+/// A selection goes with a click elsewhere, but not with one on it.
+async fn selections(w: &adw::ApplicationWindow) {
+    let click = w.observe_controllers().iter::<glib::Object>().flatten().filter_map(|c| c.downcast::<gtk::GestureClick>().ok()).find(|c| c.name().is_some_and(|n| n == "let-go")).expect("what sees the clicks");
+    let press = |on: &gtk::Widget| {
+        let b = on.compute_bounds(w).expect("its place");
+        click.emit_by_name::<()>("pressed", &[&1i32, &f64::from(b.x() + b.width() / 2.0), &f64::from(b.y() + b.height() / 2.0)]);
+    };
+    let header: gtk::Widget = all_of::<adw::HeaderBar>(w).into_iter().max_by_key(|h| h.width()).expect("a title bar").upcast();
+    let emoji: gtk::Widget = all_of::<gtk::MenuButton>(w).into_iter().find(|b| b.icon_name().is_some_and(|i| i.contains("face-smile"))).expect("the emojis").upcast();
+    let text = all_of::<gtk::Label>(w).into_iter().rfind(|l| l.is_selectable() && l.text().len() > 3).expect("a message");
+    for elsewhere in [&header, &emoji] {
+        press(text.upcast_ref());
+        text.select_region(0, 3);
+        press(text.upcast_ref());
+        check("selected text stays when clicked", text.selection_bounds().is_some());
+        text.grab_focus();
+        text.select_region(0, 3);
+        press(elsewhere);
+        check("and goes with a click elsewhere", text.selection_bounds().is_none());
+        check("without a caret left there", !text.has_focus() && !text.is_focus());
+    }
+    let field = all_of::<gtk::TextView>(w).into_iter().find(|t| t.is_editable()).expect("the text box");
+    let written = field.buffer();
+    field.grab_focus();
+    written.set_text("Something");
+    written.select_range(&written.start_iter(), &written.end_iter());
+    press(&emoji);
+    check("an emoji can take its place", written.has_selection());
+    press(&header);
+    check("what one writes is no longer selected, either", !written.has_selection() && written.char_count() == 9);
+    written.set_text("");
 }
 
 /// The menus on screen can be opened, and what they offer can be chosen.
@@ -454,12 +707,7 @@ async fn reply_and_background(w: &adw::ApplicationWindow) {
     pause(700).await;
     let settings = window_dialog();
     let row = |title: &str| all_of::<adw::SwitchRow>(&settings).into_iter().find(|r| r.title() == title);
-    // It is on the page about the app; both are there at once, but one is shown.
-    if row("Keep running when the window is closed").is_none() {
-        let stack = all_of::<adw::ViewStack>(&settings).into_iter().next();
-        stack.inspect(|s| s.set_visible_child_name("app"));
-        pause(400).await;
-    }
+    check("the settings", shows(&settings, "Keep running when the window is closed").await);
     let switch = row("Keep running when the window is closed").expect("the switch");
     switch.set_active(true);
     close_dialogs().await;
@@ -469,6 +717,273 @@ async fn reply_and_background(w: &adw::ApplicationWindow) {
     command("show-window", None);
     pause(500).await;
     check("and back", w.is_visible() && label(w, "Hiking club").is_some());
+}
+
+/// The bubble in which a message is edited.
+async fn edit(w: &adw::ApplicationWindow, old: &str, new: &str) {
+    let message = label(w, old).expect("our message");
+    menu_command(&message, "msg.edit");
+    pause(1_200).await;
+    let layer = || all_of::<gtk::Widget>(w).into_iter().find(|b| b.type_().name() == "KitEditBubble");
+    let bubble = layer().expect("the bubble to edit in");
+    let card = bubble.first_child().expect("its card");
+    let (at, of) = (card.compute_bounds(w).expect("the card"), message.compute_bounds(w).expect("the message"));
+    let apart = at.y() > of.y() + of.height() || at.y() + at.height() < of.y();
+    check("the bubble is beside the message", apart && at.x() >= 0.0 && at.x() + at.width() <= w.width() as f32);
+    let text = all_of::<gtk::TextView>(&bubble).into_iter().next().expect("its text box");
+    check("it has the text", text.buffer().property::<String>("text") == old);
+    picture("edit").await;
+    text.buffer().set_text(new);
+    button(&bubble, "object-select").expect("a button to save").emit_clicked();
+    pause(600).await;
+    check("the bubble is gone", layer().is_none());
+}
+
+/// Whether the unread numbers are there, and white.
+fn unread(w: &adw::ApplicationWindow) -> bool {
+    let numbers: Vec<gtk::Label> = all_of::<gtk::Label>(w).into_iter().filter(|l| l.has_css_class("unread-badge")).collect();
+    !numbers.is_empty() && numbers.iter().all(|l| l.color().red() + l.color().green() + l.color().blue() == 3.0)
+}
+
+/// The floating call: its size, and the pictures in it (made up, see `tools/walk.sh`).
+async fn call_window(w: &adw::ApplicationWindow) {
+    let of_type = |name: &'static str| all_of::<gtk::Widget>(w).into_iter().find(move |p| p.type_().name() == name);
+    let panel = of_type("KitCallFrame").expect("the call");
+    let size = || (panel.width(), panel.height());
+    let voice = size();
+    check("a small window without pictures", voice.0 < 330 && voice.1 < 400);
+    let right = panel.compute_bounds(w).map_or(0.0, |b| b.x() + b.width());
+    check("at the right", right > w.width() as f32 - 40.0);
+    // Larger and smaller by its corner, in both directions.
+    let layer = panel.parent().expect("what it is on");
+    let drag = layer.observe_controllers().iter::<glib::Object>().flatten().find_map(|c| c.downcast::<gtk::GestureDrag>().ok()).expect("what moves it");
+    let resize = async |dx: f64, dy: f64| {
+        let b = panel.compute_bounds(w).expect("the panel");
+        drag.emit_by_name::<()>("drag-begin", &[&f64::from(b.x() + b.width() - 9.0), &f64::from(b.y() + b.height() - 9.0)]);
+        drag.emit_by_name::<()>("drag-update", &[&dx, &dy]);
+        drag.emit_by_name::<()>("drag-end", &[&dx, &dy]);
+        pause(1_100).await;
+    };
+    let b = panel.compute_bounds(w).expect("the panel");
+    drag.emit_by_name::<()>("drag-begin", &[&f64::from(b.x() + 60.0), &f64::from(b.y() + 20.0)]);
+    drag.emit_by_name::<()>("drag-update", &[&-200.0f64, &0.0f64]);
+    drag.emit_by_name::<()>("drag-end", &[&-200.0f64, &0.0f64]);
+    pause(1_100).await;
+    resize(80.0, 90.0).await;
+    check(&format!("larger without pictures: {:?} from {voice:?}", size()), size() == (voice.0 + 80, voice.1 + 90));
+    picture("call larger").await;
+    resize(-80.0, -90.0).await;
+    check(&format!("and smaller: {:?}", size()), size() == voice);
+    let mute = button(w, "audio-input-microphone").filter(|b| b.is_ancestor(&panel)).or_else(|| all_of::<gtk::Button>(&panel).into_iter().find(|b| b.has_css_class("call-mute"))).expect("the mute button");
+    let color = || all_of::<gtk::Image>(&mute).first().map(|i| i.color()).expect("its icon");
+    let before = color();
+    mute.emit_clicked();
+    pause(1_200).await;
+    check("muted is seen", color() != before && mute.icon_name().is_some_and(|i| i.contains("disabled")));
+    picture("call muted").await;
+    mute.emit_clicked();
+    let stop = button(w, "call-stop").expect("the button to hang up");
+    check("white on red", all_of::<gtk::Image>(&stop).first().is_some_and(|i| i.color().red() + i.color().green() + i.color().blue() == 3.0));
+    if std::env::var_os("SERPENTS_CAMERA").is_none() {
+        return;
+    }
+    let camera = all_of::<gtk::ToggleButton>(&panel).into_iter().find(|b| b.icon_name().is_some_and(|i| i == "camera-video-symbolic")).expect("the camera button");
+    camera.emit_clicked();
+    pause(3_000).await;
+    let with_pictures = size();
+    check("larger with pictures", with_pictures.0 > voice.0 && with_pictures.1 > voice.1);
+    let stage = of_type("KitCallStage").expect("the pictures");
+    let tiles = || {
+        let mut all: Vec<gtk::Widget> = stage.observe_children().iter::<glib::Object>().flatten().filter_map(|c| c.downcast().ok()).collect();
+        all.retain(|t: &gtk::Widget| t.is_visible());
+        all.sort_by_key(|t| -t.width() * t.height());
+        all
+    };
+    let shown = tiles();
+    check("two pictures", shown.len() == 2);
+    let (large, small) = (&shown[0], &shown[1]);
+    let at = |t: &gtk::Widget| t.compute_bounds(&stage).expect("on the stage");
+    let (l, s) = (at(large), at(small));
+    let middle = s.x() + s.width() / 2.0;
+    check("the small one is below, in the middle", s.y() >= l.y() + l.height() && (middle - stage.width() as f32 / 2.0).abs() < 2.0);
+    picture("call video").await;
+    // Moved to every corner: as large as before.
+    let drag = w.content().and_then(|c| {
+        all_of::<gtk::Overlay>(&c).into_iter().find(|o| panel.parent().as_ref() == Some(o.upcast_ref())).and_then(|o| o.observe_controllers().iter::<glib::Object>().flatten().find_map(|c| c.downcast::<gtk::GestureDrag>().ok()))
+    }).expect("what moves it");
+    let head = panel.compute_bounds(w).expect("the panel");
+    drag.emit_by_name::<()>("drag-begin", &[&f64::from(head.x() + 60.0), &f64::from(head.y() + 20.0)]);
+    // A closed hand while it is held, an open one before and after.
+    let hand = || all_of::<gtk::Box>(&panel).into_iter().find(|b| b.has_css_class("call-panel-header")).and_then(|b| b.cursor()?.name()).unwrap_or_default();
+    check("a closed hand", hand() == "grabbing");
+    for (dx, dy) in [(-300.0, 0.0), (400.0, 0.0), (400.0, 500.0), (-900.0, 500.0), (-200.0, 40.0)] {
+        drag.emit_by_name::<()>("drag-update", &[&dx, &dy]);
+        pause(1_100).await;
+        check(&format!("as large as before, moved by {dx}, {dy}"), size() == with_pictures);
+    }
+    drag.emit_by_name::<()>("drag-end", &[&-200.0f64, &40.0f64]);
+    check("it moved", panel.compute_bounds(w).is_some_and(|b| b.x() != head.x()));
+    check("an open hand", hand() == "grab");
+    // Dragged far beyond every edge, it covers no bar.
+    let place = || panel.compute_bounds(w).expect("the panel");
+    let edge = |bar: gtk::Widget| bar.compute_bounds(w).map(|b| (b.y(), b.y() + b.height())).expect("a bar");
+    let bars = |top: bool| all_of::<gtk::Widget>(w).into_iter().filter(move |b| b.type_().name() == if top { "AdwHeaderBar" } else { "AdwViewSwitcherBar" });
+    let under = bars(true).map(|b| edge(b).1).fold(0.0, f32::max);
+    let over = bars(false).map(|b| edge(b).0).fold(w.height() as f32, f32::min);
+    let move_to = async |dx: f64, dy: f64| {
+        let from = place();
+        drag.emit_by_name::<()>("drag-begin", &[&f64::from(from.x() + 60.0), &f64::from(from.y() + 20.0)]);
+        drag.emit_by_name::<()>("drag-update", &[&dx, &dy]);
+        drag.emit_by_name::<()>("drag-end", &[&dx, &dy]);
+        pause(1_100).await;
+    };
+    move_to(3_000.0, -3_000.0).await;
+    check(&format!("below the bar at the top: {} from {under}", place().y()), place().y() >= under && under > 30.0);
+    // At the right it stays, whatever the window's size.
+    let right = |w: &adw::ApplicationWindow| w.width() as f32 - place().x() - place().width();
+    let (gap, before) = (right(w), (w.width(), w.height()));
+    for (width, height) in [(1_250, 850), (900, 700), before] {
+        w.set_default_size(width, height);
+        pause(1_500).await;
+        check(&format!("still at the right with a width of {}: {}", w.width(), right(w)), w.width() == width && (right(w) - gap).abs() < 1.5 && gap < 40.0);
+    }
+    move_to(0.0, 3_000.0).await;
+    check(&format!("above the bar at the bottom: {} to {over}", place().y() + place().height()), place().y() + place().height() <= over);
+    // From two sides to one and back it stays at that height, at every moment: the panes
+    // change, and are hidden for a moment, but the bars are where they were.
+    for width in [660, before.0] {
+        let mut seen: Vec<i32> = Vec::new();
+        w.set_default_size(width, before.1);
+        for _ in 0..90 {
+            if let Some(b) = panel.compute_bounds(w) {
+                seen.push((b.y() + b.height()).round() as i32);
+            }
+            pause(20).await;
+        }
+        seen.dedup();
+        check(&format!("no jump on the way to a width of {width}: {seen:?}"), seen.len() == 1 && w.width() == width);
+    }
+    move_to(-150.0, -3_000.0).await;
+    // Smaller by its corner.
+    let corner = panel.compute_bounds(w).expect("the panel");
+    drag.emit_by_name::<()>("drag-begin", &[&f64::from(corner.x() + corner.width() - 9.0), &f64::from(corner.y() + corner.height() - 9.0)]);
+    drag.emit_by_name::<()>("drag-update", &[&-2_000.0f64, &-60.0f64]);
+    drag.emit_by_name::<()>("drag-end", &[&-2_000.0f64, &-60.0f64]);
+    pause(1_200).await;
+    let narrow = size();
+    check(&format!("narrow: {narrow:?}"), narrow.0 < 300 && narrow.1 < with_pictures.1);
+    picture("call narrow").await;
+    // A click on the small one.
+    let click = small.observe_controllers().iter::<glib::Object>().flatten().find_map(|c| c.downcast::<gtk::GestureClick>().ok()).expect("a click");
+    click.emit_by_name::<()>("released", &[&1i32, &5f64, &5f64]);
+    pause(1_200).await;
+    check("the clicked one is large", tiles()[0] == *small && size() == narrow);
+    picture("call swapped").await;
+    // The camera off and on again: each time as large as it was so. (The other person's
+    // is off, too, or there would still be a picture.)
+    crate::backend::peer_camera(false);
+    camera.emit_clicked();
+    pause(1_500).await;
+    check("as small as before", size() == voice);
+    camera.emit_clicked();
+    pause(2_500).await;
+    check("and as large", size() == narrow);
+    if std::env::var_os("SERPENTS_SCREEN").is_some() {
+        sharing(w, &panel, &camera).await;
+    }
+    if camera.is_active() {
+        camera.emit_clicked();
+    }
+    pause(600).await;
+}
+
+/// The screen in place of the camera, until one of the two sides ends it. The made-up
+/// screen ends by itself after some seconds, as when the desktop stops it.
+async fn sharing(w: &adw::ApplicationWindow, panel: &gtk::Widget, camera: &gtk::ToggleButton) {
+    let screen = all_of::<gtk::ToggleButton>(panel).into_iter().find(|b| b.icon_name().is_some_and(|i| i == "video-display-symbolic")).expect("the screen button");
+    // What is on: the screen, the camera.
+    let becomes = async |on: (bool, bool)| {
+        for _ in 0..100 {
+            if (screen.is_active(), camera.is_active()) == on && screen.is_sensitive() && camera.is_sensitive() {
+                return true;
+            }
+            pause(100).await;
+        }
+        false
+    };
+    let share = async || {
+        screen.emit_clicked();
+        becomes((true, false)).await
+    };
+    check("the camera is on", becomes((false, true)).await);
+    check("the screen instead of the camera", share().await);
+    pause(1_000).await;
+    picture("shared screen").await;
+    screen.emit_clicked();
+    check("the camera again", becomes((false, true)).await && label(w, "Screen sharing has ended").is_none());
+    check("shared once more", share().await);
+    check("ended from outside", becomes((false, true)).await && shows(w, "Screen sharing has ended").await);
+    check("and once more", share().await);
+    camera.emit_clicked();
+    check("the camera instead of the screen", becomes((false, true)).await);
+    // Without the camera there is nothing to go back to.
+    camera.emit_clicked();
+    check("nothing on", becomes((false, false)).await);
+    check("only the screen", share().await);
+    check("ended from outside, too", becomes((false, false)).await);
+    check("shared as the call ends", share().await);
+}
+
+/// A voice message, of a sound made up for it (see `tools/walk.sh`).
+async fn record(w: &adw::ApplicationWindow) {
+    if std::env::var_os("SERPENTS_MICROPHONE").is_none() {
+        return;
+    }
+    let notes = || all_of::<gtk::DrawingArea>(w).into_iter().filter(|a| a.has_css_class("waveform") && a.ancestor(gtk::ListView::static_type()).is_some()).count();
+    let before = notes();
+    let begin = || button(w, "audio-input-microphone").expect("the microphone").emit_clicked();
+    begin();
+    pause(2_600).await;
+    check("the time", label(w, "0:02").is_some());
+    let place = |b: &gtk::Button| b.compute_bounds(w).map_or(0.0, |b| b.x());
+    let (microphone, discard) = (button(w, "audio-input-microphone").expect("it"), button(w, "user-trash").expect("a button to discard it"));
+    check("the microphone is at the other end", place(&microphone) < place(&discard) - 300.0);
+    picture("recording").await;
+    discard.emit_clicked();
+    pause(700).await;
+    check("discarded", notes() == before && label(w, "0:02").is_none());
+    check("and in its place again", button(w, "audio-input-microphone").is_some_and(|b| place(&b) > 600.0));
+    begin();
+    pause(1_500).await;
+    button(w, "-send-").expect("the button to send").emit_clicked();
+    pause(1_500).await;
+    check("sent", notes() > before);
+}
+
+/// The edge between the chat list and the chat.
+async fn widths(w: &adw::ApplicationWindow) {
+    let panes = all_of::<gtk::Widget>(w).into_iter().find(|p| p.type_().name() == "KitPanes").expect("the two panes");
+    let list = all_of::<gtk::SearchEntry>(&panes).into_iter().next().expect("the search");
+    let was = list.width();
+    let wide = |px: i32| {
+        panes.set_property("sidebar-width", px);
+        pause(1_100)
+    };
+    wide(500).await;
+    check("a wider list", list.width() > was + 100);
+    picture("wide list").await;
+    wide(5_000).await;
+    check("the chat keeps some room", outside(w) == 0 && button(w, "audio-input-microphone").is_some());
+    wide(10).await;
+    check("and the list", list.width() > 100);
+    wide(0).await;
+    check("as at first", list.width() == was);
+}
+
+/// Our message to Anna, perhaps scrolled out of sight: how much is below it depends on
+/// the time, as there is a date between messages of two days.
+fn by_the_door(w: &adw::ApplicationWindow) -> gtk::Label {
+    all_of_hidden::<gtk::Label>(w).into_iter().find(|l| l.is_selectable() && l.text().contains("by the door")).expect("our message")
 }
 
 fn window_dialog() -> adw::Dialog {
@@ -494,7 +1009,10 @@ async fn walk(all: bool) {
     // The chat list, and the pages beside it.
     check("chat list", shows(&w, "Hiking club").await && shows(&w, "Anna Berger").await && shows(&w, "+49 15550 000009").await);
     check("lists of chats", !all || label(&w, "Outdoors").is_some());
+    // GNOME's blue: black is seen better on it. The same with every theme.
+    check("unread numbers", unread(&w));
     picture("chat list").await;
+    themes().await;
     check("call buttons only with calls", all == button(&w, "camera-video").is_some());
     let stack = all_of::<adw::ViewStack>(&w).into_iter().next().expect("the pages");
     let pages = stack.pages();
@@ -527,7 +1045,16 @@ async fn walk(all: bool) {
         (HIKING, "River tour"),
     ] {
         open(chat, text).await;
+        times(&w);
     }
+    // Hidden, or without a size, until the window is drawn again.
+    for _ in 0..40 {
+        if times(&w).0 > 0 {
+            break;
+        }
+        pause(100).await;
+    }
+    check("times beside the text", times(&w).0 > 0);
     picture("group chat").await;
     open("person:me", "Library card").await;
     let note = all_of::<adw::Avatar>(&w).into_iter().filter(|a| a.icon_name().is_some_and(|i| i == "x-office-document-symbolic")).count();
@@ -553,6 +1080,7 @@ async fn walk(all: bool) {
     open("person:anna", "by the door").await;
     picture("direct chat").await;
     old_photo(&w).await;
+    selections(&w).await;
     menus_work(&w).await;
     let ours = label(&w, "by the door").expect("our message");
     dialog("message info", "Read", || menu_command(&ours, "msg.info")).await;
@@ -560,14 +1088,22 @@ async fn walk(all: bool) {
     dialog("contact info", "Anna Berger", || menu_command(&menu, "conv.info")).await;
     write(&w, "A line from the walk").await;
     check("an answer", shows(&w, "Sounds good!").await);
-    menu_command(&label(&w, "A line from the walk").expect("our message"), "msg.edit");
-    pause(200).await;
-    write(&w, "Another line").await;
+    edit(&w, "A line from the walk", "Another line").await;
     check("edited", shows(&w, "edited").await && label(&w, "A line from the walk").is_none());
+    let edits = |of: &gtk::Label| {
+        let mut row = of.parent();
+        while let Some(r) = row.clone().filter(|r| !r.has_css_class("message-row")) {
+            row = r.parent();
+        }
+        all_of_hidden::<gtk::Button>(&row.expect("its row")).iter().any(|b| b.icon_name().is_some_and(|i| i == "document-edit-symbolic"))
+    };
+    check("an old message is not edited any more", !edits(&by_the_door(&w)) && edits(&label(&w, "Another line").expect("our message")));
+    record(&w).await;
+    widths(&w).await;
     if all {
         for name in ["msg.star", "msg.pin-day"] {
             // Drawn anew each time.
-            menu_command(&label(&w, "by the door").expect("our message"), name);
+            menu_command(&by_the_door(&w), name);
             pause(300).await;
         }
         dialog("starred messages", "by the door", || command("starred", None)).await;
@@ -603,7 +1139,8 @@ async fn walk(all: bool) {
     delete_a_chat(&w).await;
 
     // Windows. The texts are the headings they have.
-    dialog("settings", if all { "Last seen" } else { "Blocked contacts" }, || command("preferences", None)).await;
+    dialog("settings", "Show notifications", || command("preferences", None)).await;
+    settings(all).await;
     dialog("about", "Demo", || command("about", None)).await;
     dialog("new chat", "Phone number", || command("new-chat", None)).await;
     if all {
@@ -614,13 +1151,36 @@ async fn walk(all: bool) {
             ("lists", "Outdoors"),
             ("follow-channel", "channel"),
             ("join-call-link", "call"),
-            ("post-status", "status"),
+            ("post-status", "Text story"),
         ] {
             dialog(name, text, || command(name, None)).await;
         }
         features(&w).await;
+        stories(&w).await;
+        // The app ends during a call.
+        button(&w, "call-start").expect("the call button").emit_clicked();
+        check("a last call", shows(&w, "Ringing").await);
     }
     pause(300).await;
+}
+
+/// A call with everything on, and the app is closed: `tools/walk.sh` sees whether it ends
+/// as it should.
+async fn end_in_a_call() {
+    pause(500).await;
+    let w = window();
+    open("person:anna", "See you on Saturday").await;
+    button(&w, "call-start").expect("the call button").emit_clicked();
+    check("ringing", shows(&w, "Ringing").await);
+    check("the time talked", shows(&w, "0:01").await);
+    let toggle = |icon: &str| all_of::<gtk::ToggleButton>(&w).into_iter().find(|b| b.icon_name().is_some_and(|i| i == icon)).expect("a button of the call");
+    toggle("camera-video-symbolic").emit_clicked();
+    pause(1_500).await;
+    toggle("video-display-symbolic").emit_clicked();
+    pause(1_500).await;
+    check("the screen is shared", toggle("video-display-symbolic").is_active());
+    w.close();
+    check("the window goes at once", !w.is_visible());
 }
 
 /// The menu button whose menu has `command`.
@@ -645,6 +1205,103 @@ fn drawn(w: &adw::ApplicationWindow) -> usize {
     all_of::<gtk::Overlay>(w).iter().filter(|o| o.has_css_class("sticker-message")).count()
 }
 
+/// Seeing, answering and posting stories.
+async fn stories(w: &adw::ApplicationWindow) {
+    let stack = all_of::<adw::ViewStack>(w).into_iter().next().expect("the pages");
+    stack.set_visible_child_name("status");
+    check("the page of stories", shows(&stack, "Emma Novak").await && shows(&stack, "My story").await);
+    let row = |who: &str| all_of::<adw::ActionRow>(&stack).into_iter().find(|r| r.title() == who).expect("someone's stories");
+    let is_new = |who: &str| label(&row(who), "New").is_some();
+    check("new stories", is_new("Emma Novak") && is_new("Farid Haddad") && !is_new("My story"));
+    picture("stories").await;
+
+    WidgetExt::activate(&row("Emma Novak"));
+    check("a photo story", shows(w, "Good morning!").await);
+    let field = || all_of::<gtk::Entry>(w).into_iter().find(|e| e.has_css_class("status-reply"));
+    check("its text box", field().is_some_and(|f| f.placeholder_text().is_some_and(|t| t == "Reply to Emma Novak")));
+    picture("photo story").await;
+    if let Some(b) = button(w, "go-next") {
+        b.emit_clicked();
+    }
+    check("a text story", shows(w, "Tea first.").await);
+    let words = label(w, "Tea first.").expect("its text");
+    check("its colours", words.attributes().is_some());
+    if let Some(f) = field() {
+        f.grab_focus();
+        f.set_text("Coffee!");
+        pause(1_000).await;
+        // Time stands still while one writes.
+        check("paused for writing", button(w, "media-playback-start").is_some());
+        picture("text story").await;
+        f.emit_activate();
+    }
+    check("answered", shows(w, "Reply sent").await);
+    if let Some(b) = button(w, "window-close") {
+        b.emit_clicked();
+    }
+    pause(1_000).await;
+    check("seen stories", !is_new("Emma Novak") && is_new("Farid Haddad"));
+    // Without any: a word about it, which is no row.
+    let list = all_of::<gtk::ListBox>(&stack).into_iter().next().expect("their list");
+    check("rows only of people", list.observe_children().iter::<glib::Object>().flatten().all(|c| c.is::<gtk::ListBoxRow>()));
+
+    // Ours: who saw it.
+    WidgetExt::activate(&row("My story"));
+    check("ours", shows(w, "On the train").await && field().is_none());
+    match button(w, "1 view") {
+        Some(b) => b.emit_clicked(),
+        None => fail("nobody saw it"),
+    }
+    pause(1_000).await;
+    let info = window().visible_dialog().expect("who saw it");
+    check("who saw it", ["Viewed · 1", "Anna Berger", "Not viewed yet · 1", "Ben Okafor"].iter().all(|t| label(&info, t).is_some()));
+    picture("who saw a story").await;
+    close_dialogs().await;
+    if let Some(b) = button(w, "window-close") {
+        b.emit_clicked();
+    }
+    pause(500).await;
+
+    // A new one: its text and colour, then for whom.
+    command("post-status", None);
+    pause(1_000).await;
+    let d = window().visible_dialog().expect("the editor");
+    let next = button(&d, "Next").expect("the button to go on");
+    check("nothing to post yet", !next.is_sensitive());
+    let text = all_of::<gtk::TextView>(&d).into_iter().next().expect("the text");
+    text.buffer().set_text(&format!("Violets{}", "!".repeat(800)));
+    all_of::<gtk::ToggleButton>(&d).into_iter().find(|b| b.has_css_class("status-color-2")).expect("a colour").set_active(true);
+    pause(800).await;
+    check("no more than 700 letters", text.buffer().char_count() == 700);
+    text.buffer().set_text("Violets are violet");
+    pause(300).await;
+    picture("new story").await;
+    next.emit_clicked();
+    check("for whom", shows(&window(), "Share with").await);
+    pause(500).await;
+    let d = window().visible_dialog().expect("the lists");
+    let post = button(&d, "Post").expect("the button to post");
+    check("nobody chosen yet", !post.is_sensitive() && label(&d, "Group · 6 people").is_some());
+    picture("for whom").await;
+    let family = all_of::<adw::ActionRow>(&d).into_iter().find(|r| r.title() == "Family").expect("a list");
+    family.emit_activate();
+    all_of::<gtk::CheckButton>(&family).into_iter().next().expect("its box").set_active(true);
+    pause(300).await;
+    post.emit_clicked();
+    check("posted", shows(&stack, "2 updates").await);
+
+    stack.set_visible_child_name("chats");
+    open("person:emma", "Coffee!").await;
+}
+
+/// How many tabs the sticker panel has when it is opened now.
+fn sticker_tabs(stickers: &gtk::MenuButton) -> usize {
+    stickers.popup();
+    let count = stickers.popover().map_or(0, |p| all_of_hidden::<gtk::ToggleButton>(&p).len());
+    stickers.popdown();
+    count
+}
+
 /// What not every messenger has.
 async fn features(w: &adw::ApplicationWindow) {
     // A stranger's request: no text box until it is accepted.
@@ -656,7 +1313,7 @@ async fn features(w: &adw::ApplicationWindow) {
     pause(500).await;
     check("accepted", writable() && button(w, "Accept").is_none());
 
-    open("person:anna", "by the door").await;
+    open("person:anna", "See you on Saturday").await;
     menu_command(&menu_button(w, "conv.info").expect("the chat's menu"), "conv.info");
     pause(1_000).await;
     let info = window().visible_dialog().expect("her info");
@@ -676,7 +1333,7 @@ async fn features(w: &adw::ApplicationWindow) {
     close_dialogs().await;
 
     // Whom to forward to: those saved; others only when looked for; no addresses.
-    menu_command(&label(w, "by the door").expect("our message"), "msg.forward");
+    menu_command(&by_the_door(w), "msg.forward");
     pause(800).await;
     let picker = window().visible_dialog().expect("the picker");
     check("saved people", label(&picker, "Farid Haddad").is_some() && label(&picker, "+49").is_some());
@@ -699,9 +1356,33 @@ async fn features(w: &adw::ApplicationWindow) {
     pause(800).await;
     check("send a sticker", drawn(w) > before);
     stickers.popdown();
+    // A pack someone wrote of: looked at, added, removed.
+    write(w, "Look: https://example.org/stickers/more").await;
+    let link = all_of::<gtk::Label>(w).into_iter().rfind(|l| l.is_selectable() && l.text().contains("stickers/more")).expect("the link");
+    let tabs = || sticker_tabs(&stickers);
+    let before = tabs();
+    for (button_text, there) in [("Add to my stickers", before + 1), ("Remove from my stickers", before)] {
+        link.emit_by_name::<bool>("activate-link", &[&"https://example.org/stickers/more"]);
+        pause(1_200).await;
+        let pack = window().visible_dialog().expect("the pack");
+        check("the pack of a link", shows(&pack, "More faces").await && all_of::<gtk::FlowBoxChild>(&pack).len() == 4);
+        picture("sticker pack").await;
+        button(&pack, button_text).expect("its button").emit_clicked();
+        pause(1_000).await;
+        check(button_text, window().visible_dialog().is_none() && tabs() == there);
+    }
 
     button(w, "call-start").expect("the call button").emit_clicked();
-    check("call", shows(w, "Connected").await);
+    check("ringing", shows(w, "Ringing").await);
+    check("the time talked", shows(w, "0:02").await);
+    // The same in the chat, where it was ringing before; it goes on.
+    let line = || all_of::<gtk::Button>(w).into_iter().rfind(|b| b.has_css_class("call-line")).and_then(|b| all_of::<gtk::Label>(&b).last().map(|l| l.text().to_string())).unwrap_or_default();
+    let seconds = |t: &str| t.strip_prefix("0:").and_then(|s| s.parse::<u32>().ok());
+    let before = line();
+    pause(2_200).await;
+    check(&format!("the time in the chat: {before}, then {}", line()), seconds(&before).zip(seconds(&line())).is_some_and(|(a, b)| b >= a + 2 && b <= a + 4));
+    picture("call in the chat").await;
+    call_window(w).await;
     picture("call").await;
     match button(w, "call-stop") {
         Some(b) => b.emit_clicked(),
@@ -709,6 +1390,7 @@ async fn features(w: &adw::ApplicationWindow) {
     }
     pause(500).await;
     check("the call is over", button(w, "call-stop").is_none());
+    check(&format!("how long it took: {}", line()), line() == "3 s");
 
     // A channel's posts.
     let stack = all_of::<adw::ViewStack>(w).into_iter().next().expect("the pages");

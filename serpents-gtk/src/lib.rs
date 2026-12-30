@@ -3,18 +3,25 @@
 //! backend starts is in its [`App`], given to [`run`].
 
 mod avatars;
+mod backdrop;
+mod call_stage;
 mod chat_info;
 mod composer;
 mod density;
 mod drop;
+mod edit_bubble;
+mod floating;
 mod hfw_bin;
 mod i18n;
 mod chat_view;
 mod image_view;
 mod lightbox;
+mod logger;
+mod look;
 mod loose;
 mod notify;
 mod media_view;
+mod panes;
 mod player;
 mod dialogs;
 mod prefs;
@@ -22,12 +29,15 @@ mod qr_code;
 mod recorder;
 mod reply;
 mod safety;
+mod selection;
 mod sidebar;
+mod slide;
 mod status_view;
 mod style_switch;
 mod stickers;
 mod sync_card;
 mod themes;
+mod timed_text;
 #[cfg(feature = "transcription")]
 mod transcribe;
 mod tray;
@@ -40,6 +50,7 @@ use std::sync::{Arc, OnceLock};
 
 use adw::prelude::*;
 pub use gtk;
+pub use logger::Harmless;
 pub use gtk::glib;
 use serpents_core::backend::{Backend, Supported};
 use serpents_core::{Config, Event};
@@ -61,6 +72,9 @@ pub struct App {
     pub texts: Texts,
     /// Privacy switches only this app has.
     pub switches: fn() -> Vec<Switch>,
+    /// Messages of the libraries it uses that are no fault, though logged as one: they
+    /// are shown with `RUST_LOG=debug` only.
+    pub harmless: &'static [Harmless],
 }
 
 /// Starts the backend: what the UI asks, and what it is told.
@@ -119,7 +133,7 @@ pub struct Ui {
     pub root: gtk::Stack,
     pub backend: Arc<dyn Backend>,
     pub login: Login,
-    pub split: adw::NavigationSplitView,
+    pub panes: panes::Panes,
     pub lightbox: lightbox::Lightbox,
     pub sidebar: sidebar::Sidebar,
     pub chat: chat_view::ChatView,
@@ -194,6 +208,18 @@ impl Ui {
     /// Ends the app, also if it goes on without its window.
     pub fn quit(self: &Rc<Self>) {
         self.background.set(false);
+        // A call ends first.
+        if let Some(over) = dialogs::leave_call(self) {
+            self.window.set_visible(false);
+            glib::spawn_future_local(glib::clone!(
+                #[strong(rename_to = ui)] self,
+                async move {
+                    over.await;
+                    ui.quit();
+                }
+            ));
+            return;
+        }
         self.window.close();
         if let Some(app) = gtk::gio::Application::default() {
             app.quit();
@@ -381,8 +407,9 @@ impl Ui {
             Event::CallWaitingRoom { call_id, users } => dialogs::call_waiting_room(self, &call_id, users),
             Event::CallVideoRequest { call_id } => dialogs::call_video_request(self, &call_id),
             Event::CallUpdate { call_id, text } => dialogs::call_status(&call_id, &text),
+            Event::CallPhase { call_id, phase } => dialogs::call_phase(&call_id, phase),
             Event::CallKeyframeNeeded { call_id } => dialogs::call_keyframe(&call_id),
-            Event::CallPeerVideo { call_id, video } => dialogs::call_peer_video(&call_id, video),
+            Event::CallPeerVideo { call_id, video } => dialogs::call_peer_video(self, &call_id, video),
             Event::CallReaction { call_id, name, emoji } => dialogs::call_reaction(&call_id, &name, &emoji),
             Event::AvatarChanged(jid) => self.avatars.invalidate(self, &jid),
             // The sticker panel is built anew each time it opens.
@@ -512,13 +539,42 @@ fn build_ui(app: &adw::Application) {
     login_view.set_content(Some(&gtk::ScrolledWindow::builder().child(&login.page).hscrollbar_policy(gtk::PolicyType::Never).build()));
     root.add_named(&login_view, Some("login"));
 
-    let split = adw::NavigationSplitView::new();
-    split.set_min_sidebar_width(320.0);
-    split.set_max_sidebar_width(420.0);
+    let sidebar = sidebar::Sidebar::new(&*backend);
+    let chat = chat_view::ChatView::new(&*backend);
+    let panes = panes::Panes::new(&sidebar.root, &chat.root);
+    // The window's buttons are at its outer edges, and the chat has a way back.
+    panes.bind_property("collapsed", &sidebar.header, "show-end-title-buttons").sync_create().build();
+    panes.bind_property("collapsed", &chat.header, "show-start-title-buttons").sync_create().build();
+    panes.bind_property("collapsed", &chat.back, "visible").sync_create().build();
+    // The list as wide as it was left.
+    panes.set_sidebar_width(Config::default_for_user().appearance.sidebar_width.unwrap_or(0));
+    let saving: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
+    panes.connect_sidebar_width_notify(move |panes| {
+        // Once it is let go of, or held still.
+        let save = glib::timeout_add_local_once(std::time::Duration::from_millis(500), glib::clone!(
+            #[strong] saving,
+            #[weak] panes,
+            move || {
+                saving.take();
+                let mut config = Config::default_for_user();
+                config.appearance.sidebar_width = Some(panes.sidebar_width()).filter(|w| *w > 0);
+                if let Err(e) = config.save_appearance() {
+                    log::warn!("the width of the chat list: {e}");
+                }
+            }
+        ));
+        if let Some(before) = saving.replace(Some(save)) {
+            before.remove();
+        }
+    });
+    chat.back.connect_clicked(glib::clone!(
+        #[weak] panes,
+        move |_| panes.set_show_content(false)
+    ));
     // One column or two, by the width: decided in the main view itself, so it
     // takes no time while the login page is shown.
     let main = adw::BreakpointBin::new();
-    main.set_child(Some(&split));
+    main.set_child(Some(&panes));
     main.set_size_request(360, 200);
     root.add_named(&main, Some("main"));
 
@@ -533,16 +589,12 @@ fn build_ui(app: &adw::Application) {
         720.0,
         adw::LengthUnit::Sp,
     ));
-    breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
+    breakpoint.add_setter(&panes, "collapsed", Some(&true.to_value()));
     main.add_breakpoint(breakpoint);
 
-    let sidebar = sidebar::Sidebar::new(&*backend);
-    let chat = chat_view::ChatView::new(&*backend);
-    split.set_sidebar(Some(&adw::NavigationPage::new(&sidebar.root, app_name())));
-    split.set_content(Some(&chat.page));
     // As narrow as on a phone: only one breakpoint applies at a time, the last.
     let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(adw::BreakpointConditionLengthType::MaxWidth, 460.0, adw::LengthUnit::Sp));
-    narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+    narrow.add_setter(&panes, "collapsed", Some(&true.to_value()));
     for part in &chat.roomy {
         narrow.add_setter(part, "visible", Some(&false.to_value()));
     }
@@ -555,7 +607,7 @@ fn build_ui(app: &adw::Application) {
         root,
         backend,
         login,
-        split,
+        panes,
         lightbox,
         sidebar,
         chat,
@@ -625,14 +677,28 @@ fn build_ui(app: &adw::Application) {
             ui.chat.save_draft_on_quit(&ui);
             if ui.background.get() {
                 // Starting the app again, or a notification, shows it again.
+                dialogs::keep_call(&ui);
                 window.set_visible(false);
                 return glib::Propagation::Stop;
             }
             ui.notifier.withdraw_all();
+            // A call ends first.
+            if let Some(over) = dialogs::leave_call(&ui) {
+                window.set_visible(false);
+                glib::spawn_future_local(glib::clone!(
+                    #[weak] window,
+                    async move {
+                        over.await;
+                        window.destroy();
+                    }
+                ));
+                return glib::Propagation::Stop;
+            }
             glib::Propagation::Proceed
         }
     ));
     window.set_icon_name(Some(crate::app().id));
+    selection::let_go_on_clicks(&window);
     window.present();
     // Asked to end, as when the user logs out.
     for signal in [2, 15] {
@@ -750,7 +816,7 @@ pub fn run(app: App, args: &[String]) -> glib::ExitCode {
     i18n::init();
     // The chat list needs them right away; loading them takes a while.
     std::thread::spawn(serpents_core::store::load_phone_formats);
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    logger::init(crate::app().harmless);
     if let Err(e) = gst::init() {
         log::warn!("GStreamer unavailable, voice notes disabled: {e}");
     }
@@ -792,6 +858,7 @@ pub(crate) mod tests {
             start: |_| Err(serpents_core::Fault::App.into()),
             texts: Texts { scan_hint: String::new, privacy_note: String::new, about: String::new, empty_note: String::new },
             switches: Vec::new,
+            harmless: &[],
         }
     }
 }

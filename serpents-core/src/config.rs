@@ -22,6 +22,8 @@ pub struct AppearanceConfig {
     pub theme: Option<String>,
     pub density: Density,
     pub style: Style,
+    /// The chat list's width in pixels, if the user chose one.
+    pub sidebar_width: Option<i32>,
 }
 
 /// Light or dark.
@@ -137,9 +139,9 @@ impl Config {
         self.data_dir.join("appearance.json")
     }
 
-    /// Where theme files are kept.
+    /// The theme files: the same ones for all apps with this UI, see [`crate::shared`].
     pub fn themes(&self) -> crate::theme::ThemeStore {
-        crate::theme::ThemeStore::new(&self.data_dir)
+        crate::theme::ThemeStore::new(&crate::shared::dir("serpents-kit").unwrap_or_else(|| self.data_dir.clone()))
     }
 
     pub fn save_appearance(&self) -> std::io::Result<()> {

@@ -26,7 +26,10 @@ error-number = This isn’t a valid phone number.
 error-number-refused = { $service } didn’t accept this number. Check it or wait.
 error-code-shown = You already have a code. Use it, or wait a while.
 error-list-name = Give the list a name.
-error-status-file = Choose a photo or video for your status.
+error-status-file = Choose a photo or an MP4 video.
+error-status-too-long = Choose a video of up to 30 seconds.
+error-status-off = Stories are off. Turn them on in { $service } on your phone.
+error-nobody-chosen = Nobody would see this. Choose a list with people on it.
 error-gif-file = Choose a short MP4 video to send as a GIF.
 error-picture = This picture is damaged or in an unknown format.
 error-picture-too-large = This picture is too large (at most 20 MB).
@@ -53,6 +56,10 @@ preview-voice-message = 🎤 Voice message ({ $duration })
 preview-audio = 🎵 Audio
 preview-sticker = Sticker
 preview-location = Location
+preview-story = { $stories ->
+    [yes] Story
+   *[no] Status
+    }
 preview-unsupported = Unsupported message
 preview-view-once = { $kind ->
     [photo] View-once photo

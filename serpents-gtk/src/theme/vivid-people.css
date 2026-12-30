@@ -1,0 +1,37 @@
+/* A colourful theme that says nothing about the messages of others: each person's have
+   their colour. */
+
+:root {
+  --person-share: 10%;
+}
+.bubble.sender-0 {
+  --person: var(--tint-blue);
+}
+.bubble.sender-1 {
+  --person: var(--tint-green);
+}
+.bubble.sender-2 {
+  --person: var(--tint-yellow);
+}
+.bubble.sender-3 {
+  --person: var(--tint-orange);
+}
+.bubble.sender-4 {
+  --person: var(--tint-red);
+}
+.bubble.sender-5 {
+  --person: var(--tint-pink);
+}
+.bubble.sender-6 {
+  --person: var(--tint-teal);
+}
+.bubble.sender-0:not(.outgoing):not(.sticker),
+.bubble.sender-1:not(.outgoing):not(.sticker),
+.bubble.sender-2:not(.outgoing):not(.sticker),
+.bubble.sender-3:not(.outgoing):not(.sticker),
+.bubble.sender-4:not(.outgoing):not(.sticker),
+.bubble.sender-5:not(.outgoing):not(.sticker),
+.bubble.sender-6:not(.outgoing):not(.sticker) {
+  --others-message: color-mix(in srgb, var(--person) var(--person-share), var(--view-bg-color));
+  --others-message-text: var(--theme-others-text, color(from var(--others-message) var(--readable)));
+}

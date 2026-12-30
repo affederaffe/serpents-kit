@@ -5,12 +5,17 @@
 //!   preview paintable.
 //! * [`VideoIn`]: H.264 access units from the call → decoder →
 //!   `gtk4paintablesink` paintable shown in a `gtk::Picture`.
+//!
+//! A backend that encodes and decodes by itself gets and gives plain pictures instead
+//! (`raw`).
 
+use std::cell::RefCell;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::rc::Rc;
 
 use gst::prelude::*;
-use gtk::gdk;
-use serpents_core::{RemoteVideoFrame, VideoEndpoints};
+use gtk::{gdk, glib};
+use serpents_core::{RemoteVideoFrame, VideoData, VideoEndpoints};
 
 
 /// H.264 encoders for real-time video, the preferred first: distributions have
@@ -61,6 +66,22 @@ fn encode() -> Result<String, Error> {
         "videoconvert ! video/x-raw,format=I420 ! {} ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au ! appsink name=out sync=false max-buffers=4 drop=true",
         codec(&ENCODERS)?
     ))
+}
+
+/// From raw video to pictures in `appsink name=out`, as they are.
+const PLAIN: &str = "videoconvert ! video/x-raw,format=RGBA ! appsink name=out sync=false max-buffers=2 drop=true";
+
+/// A picture from `appsink name=out`.
+fn picture_of(sample: &gst::Sample, raw: bool) -> Option<VideoData> {
+    let map = sample.buffer()?.map_readable().ok()?;
+    if !raw {
+        return Some(VideoData::H264 { data: map.as_slice().to_vec(), keyframe: false });
+    }
+    // RGBA has no gaps between the lines.
+    let size = sample.caps()?.structure(0)?;
+    let (width, height) = (size.get::<i32>("width").ok()? as u32, size.get::<i32>("height").ok()? as u32);
+    let bytes = width as usize * height as usize * 4;
+    Some(VideoData::Rgba { width, height, data: map.as_slice().get(..bytes)?.to_vec() })
 }
 
 /// How the app reads from PipeWire. PipeWire lends a camera only a few buffers;
@@ -204,6 +225,8 @@ pub enum Source {
     /// see [`camera`]); `None` opens the first V4L2 device directly, for
     /// desktops without that portal.
     Camera { fd: Option<RawFd> },
+    /// Made-up pictures, for tests: a GStreamer source.
+    Test(String),
     /// PipeWire remote from the ScreenCast portal.
     Screen { fd: OwnedFd, node: u32 },
 }
@@ -212,6 +235,8 @@ pub struct VideoOut {
     pipeline: gst::Element,
     encoder: Option<gst::Element>,
     pub preview: Option<gdk::Paintable>,
+    /// See [`VideoOut::on_end`].
+    watch: Option<gst::bus::BusWatchGuard>,
     _fd: Option<OwnedFd>,
 }
 
@@ -222,7 +247,9 @@ impl Drop for VideoOut {
 }
 
 impl VideoOut {
-    pub fn start(source: Source) -> Result<(async_channel::Receiver<Vec<u8>>, VideoOut), Error> {
+    pub fn start(source: Source, raw: bool) -> Result<(async_channel::Receiver<VideoData>, VideoOut), Error> {
+        // Encoded here for a slow line; who encodes by themself adapts to it.
+        let rate = if raw { 30 } else { 15 };
         let (input, fd) = match source {
             Source::Camera { fd: raw } => {
                 // The colour camera, in the mode chosen from what it offers;
@@ -243,11 +270,12 @@ impl VideoOut {
                     (None, Some(_)) => return Err(Error::NoCamera),
                     (None, None) => "v4l2src".to_string(),
                 };
-                (format!("{input} ! videoconvert ! videoscale ! videorate ! video/x-raw,width=640,height=480,framerate=15/1"), None)
+                (format!("{input} ! videoconvert ! videoscale ! videorate ! video/x-raw,width=640,height=480,framerate={rate}/1"), None)
             }
+            Source::Test(source) => (format!("{source} ! videoconvert ! videoscale ! video/x-raw,width=640,height=480"), None),
             Source::Screen { fd, node } => (
                 format!(
-                    "pipewiresrc fd={} path={node} {PIPEWIRE_SOURCE} keepalive-time=1000 ! videoconvert ! videoscale ! videorate ! video/x-raw,width=1280,height=720,framerate=10/1",
+                    "pipewiresrc fd={} path={node} {PIPEWIRE_SOURCE} name=screen keepalive-time=1000 ! videoconvert ! videoscale ! videorate ! video/x-raw,width=1280,height=720,framerate=10/1",
                     fd.as_raw_fd()
                 ),
                 Some(fd),
@@ -255,11 +283,11 @@ impl VideoOut {
         };
         let description = format!(
             "{input} ! tee name=t t. ! queue leaky=downstream max-size-buffers=2 ! videoconvert ! gtk4paintablesink name=preview sync=false t. ! queue leaky=downstream max-size-buffers=4 max-size-bytes=0 max-size-time=0 ! {}",
-            encode()?
+            if raw { PLAIN.to_string() } else { encode()? }
         );
         let pipeline = gst::parse::launch(&description).map_err(|e| e.to_string())?;
         let bin = pipeline.clone().downcast::<gst::Bin>().map_err(|_| "pipeline is not a bin")?;
-        let (tx, rx) = async_channel::bounded::<Vec<u8>>(8);
+        let (tx, rx) = async_channel::bounded::<VideoData>(8);
         let sink = bin
             .by_name("out")
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
@@ -268,18 +296,38 @@ impl VideoOut {
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    if let Some(buffer) = sample.buffer()
-                        && let Ok(map) = buffer.map_readable() {
-                            let _ = tx.try_send(map.as_slice().to_vec());
-                        }
+                    if let Some(picture) = picture_of(&sample, raw) {
+                        let _ = tx.try_send(picture);
+                    }
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
         );
+        // The desktop ends it: otherwise the last picture would be sent for ever. (Older
+        // versions of PipeWire cannot tell.)
+        if let Some(screen) = bin.by_name("screen").filter(|s| s.has_property("on-disconnect")) {
+            screen.set_property_from_str("on-disconnect", "eos");
+        }
         let preview = bin.by_name("preview").map(|p| p.property::<gdk::Paintable>("paintable"));
         let encoder = bin.by_name("codec");
         pipeline.set_state(gst::State::Playing).map_err(|e| format!("cannot start video capture: {e}"))?;
-        Ok((rx, VideoOut { pipeline, encoder, preview, _fd: fd }))
+        Ok((rx, VideoOut { pipeline, encoder, preview, watch: None, _fd: fd }))
+    }
+
+    /// Calls `ended` when no more pictures come: the source has ended, or fails.
+    pub fn on_end(&mut self, ended: impl Fn() + 'static) {
+        let Some(bus) = self.pipeline.bus() else { return };
+        self.watch = bus
+            .add_watch_local(move |_, message| {
+                match message.view() {
+                    gst::MessageView::Eos(_) => log::info!("video source: at its end"),
+                    gst::MessageView::Error(e) => log::warn!("video source: {} ({:?})", e.error(), e.debug()),
+                    _ => return glib::ControlFlow::Continue,
+                }
+                ended();
+                glib::ControlFlow::Break
+            })
+            .ok();
     }
 
     /// Asks the encoder for an IDR frame (the peer lost the stream).
@@ -291,6 +339,15 @@ impl VideoOut {
             }
         }
     }
+}
+
+fn rgba(width: u32, height: u32) -> gst::Caps {
+    gst::Caps::builder("video/x-raw")
+        .field("format", "RGBA")
+        .field("width", width as i32)
+        .field("height", height as i32)
+        .field("framerate", gst::Fraction::new(0, 1))
+        .build()
 }
 
 /// How to turn a received picture upright (`videoflip`'s `video-direction`).
@@ -317,10 +374,10 @@ impl Drop for VideoIn {
 }
 
 impl VideoIn {
-    pub fn start() -> Result<(async_channel::Sender<RemoteVideoFrame>, VideoIn), Error> {
+    pub fn start(raw: bool) -> Result<(async_channel::Sender<RemoteVideoFrame>, VideoIn), Error> {
+        let decode = if raw { "max-buffers=4 leaky-type=downstream".to_string() } else { format!("caps=video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! {}", codec(&DECODERS)?) };
         let pipeline = gst::parse::launch(&format!(
-            "appsrc name=src is-live=true format=time do-timestamp=true caps=video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! {} ! videoconvert ! videoflip name=turn ! videoconvert ! gtk4paintablesink name=sink sync=false",
-            codec(&DECODERS)?
+            "appsrc name=src is-live=true format=time do-timestamp=true {decode} ! videoconvert ! videoflip name=turn ! videoconvert ! gtk4paintablesink name=sink sync=false"
         ))
         .map_err(|e| e.to_string())?;
         let bin = pipeline.clone().downcast::<gst::Bin>().map_err(|_| "pipeline is not a bin")?;
@@ -338,6 +395,8 @@ impl VideoIn {
                 // first sender it sees (the active speaker view of the call).
                 let mut followed: Option<String> = None;
                 let mut started = false;
+                // Of plain pictures; changes with the line's speed.
+                let mut size = (0, 0);
                 // As the phone is held now; changes when it is turned.
                 let mut turned = 0;
                 while let Ok(frame) = rx.recv_blocking() {
@@ -348,16 +407,28 @@ impl VideoIn {
                     if sender.is_some() && sender != followed {
                         continue;
                     }
-                    if !started && !frame.keyframe {
-                        continue;
-                    }
+                    let data = match frame.picture {
+                        VideoData::H264 { data, keyframe } => {
+                            if !started && !keyframe {
+                                continue;
+                            }
+                            data
+                        }
+                        VideoData::Rgba { width, height, data } => {
+                            if size != (width, height) {
+                                size = (width, height);
+                                src.set_caps(Some(&rgba(width, height)));
+                            }
+                            data
+                        }
+                    };
                     started = true;
                     if frame.orientation != turned {
                         turned = frame.orientation;
                         log::info!("received video: orientation {turned}, shown turned {}", upright(turned));
                         turn.set_property_from_str("video-direction", upright(turned));
                     }
-                    if src.push_buffer(gst::Buffer::from_slice(frame.data)).is_err() {
+                    if src.push_buffer(gst::Buffer::from_slice(data)).is_err() {
                         break;
                     }
                 }
@@ -369,9 +440,9 @@ impl VideoIn {
 }
 
 /// Opens camera capture and the decoder and returns the call endpoints.
-pub fn open(source: Source) -> Result<(VideoEndpoints, VideoOut, VideoIn), Error> {
-    let (outgoing, out) = VideoOut::start(source)?;
-    let (incoming, inp) = VideoIn::start()?;
+pub fn open(source: Source, raw: bool) -> Result<(VideoEndpoints, VideoOut, VideoIn), Error> {
+    let (outgoing, out) = VideoOut::start(source, raw)?;
+    let (incoming, inp) = VideoIn::start(raw)?;
     Ok((VideoEndpoints { outgoing, incoming }, out, inp))
 }
 
@@ -401,6 +472,10 @@ pub fn forget_camera_remote() {
 pub async fn camera() -> Result<Source, Error> {
     use ashpd::desktop::ResponseError;
     use ashpd::desktop::camera::Camera;
+    // Tests have no camera, and must not turn one on.
+    if let Some(source) = std::env::var("SERPENTS_CAMERA").ok().filter(|_| cfg!(debug_assertions)) {
+        return Ok(Source::Test(source));
+    }
     if let Some(fd) = CAMERA_REMOTE.lock().ok().and_then(|r| r.as_ref().map(AsRawFd::as_raw_fd)) {
         return Ok(Source::Camera { fd: Some(fd) });
     }
@@ -427,14 +502,68 @@ pub async fn camera() -> Result<Source, Error> {
     }
 }
 
+/// The desktop's permission to see a screen or window. It ends when this is dropped, and
+/// the desktop no longer says that something is shared.
+pub struct ScreenSession {
+    /// `None` for made-up pictures.
+    session: Option<Rc<ashpd::desktop::Session<ashpd::desktop::screencast::Screencast>>>,
+    watch: RefCell<Option<glib::JoinHandle<()>>>,
+}
+
+impl ScreenSession {
+    /// Calls `ended` when the desktop ends it: the user stopped it there, or closed the
+    /// window that was shared.
+    pub fn on_end(&self, ended: impl Fn() + 'static) {
+        use futures::StreamExt;
+        let Some(session) = self.session.clone() else { return };
+        let watch = glib::spawn_future_local(async move {
+            match session.receive_closed().await {
+                Ok(closed) => {
+                    let mut closed = std::pin::pin!(closed);
+                    if closed.next().await.is_some() {
+                        log::info!("the desktop ended the screen sharing");
+                        ended();
+                    }
+                }
+                Err(e) => log::warn!("the desktop will not say when the sharing ends: {e}"),
+            }
+        });
+        if let Some(before) = self.watch.replace(Some(watch)) {
+            before.abort();
+        }
+    }
+}
+
+impl Drop for ScreenSession {
+    fn drop(&mut self) {
+        if let Some(watch) = self.watch.take() {
+            watch.abort();
+        }
+        if let Some(session) = self.session.take() {
+            glib::spawn_future_local(async move {
+                // It may have ended there already.
+                if let Err(e) = session.close().await {
+                    log::debug!("screen sharing: {e}");
+                }
+            });
+        }
+    }
+}
+
 /// Asks the desktop (xdg-desktop-portal) which screen or window to share.
-pub async fn pick_screen(window: &gtk::Window) -> Result<(OwnedFd, u32, Box<dyn std::any::Any>), Error> {
+pub async fn pick_screen(window: &gtk::Window) -> Result<(Source, ScreenSession), Error> {
     use ashpd::desktop::PersistMode;
     use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+    // Tests must not show a real one.
+    if let Some(source) = std::env::var("SERPENTS_SCREEN").ok().filter(|_| cfg!(debug_assertions)) {
+        return Ok((Source::Test(source), ScreenSession { session: None, watch: RefCell::default() }));
+    }
     register_with_portals().await;
     let identifier = ashpd::WindowIdentifier::from_native(window).await;
     let proxy = Screencast::new().await.map_err(|e| e.to_string())?;
-    let session = proxy.create_session(Default::default()).await.map_err(|e| e.to_string())?;
+    let session = Rc::new(proxy.create_session(Default::default()).await.map_err(|e| e.to_string())?);
+    // From here on it is closed whatever happens.
+    let kept = ScreenSession { session: Some(session.clone()), watch: RefCell::default() };
     proxy
         .select_sources(
             &session,
@@ -457,7 +586,7 @@ pub async fn pick_screen(window: &gtk::Window) -> Result<(OwnedFd, u32, Box<dyn 
         })?;
     let node = response.streams().first().map(|s| s.pipe_wire_node_id()).ok_or("nothing selected")?;
     let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await.map_err(|e| e.to_string())?;
-    Ok((fd, node, Box::new((proxy, session))))
+    Ok((Source::Screen { fd, node }, kept))
 }
 
 #[cfg(test)]
@@ -501,6 +630,33 @@ mod tests {
         assert_eq!(turned(1), ((32, 64), [false, false, false, true]), "a quarter turn counter-clockwise");
         assert_eq!(turned(2), ((64, 32), [false, false, true, false]));
         assert_eq!(turned(3), ((32, 64), [false, true, false, false]), "a quarter turn clockwise");
+    }
+
+    /// Pictures for a backend that encodes by itself, and back to where they are shown.
+    #[test]
+    fn plain_pictures_come_and_go() {
+        gst::init().unwrap();
+        let out = gst::parse::launch(&format!("videotestsrc num-buffers=1 pattern=red ! video/x-raw,width=66,height=34 ! {PLAIN}")).unwrap().downcast::<gst::Bin>().unwrap();
+        let sink = out.by_name("out").unwrap().downcast::<gst_app::AppSink>().unwrap();
+        out.set_state(gst::State::Playing).unwrap();
+        let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(10)).unwrap();
+        let Some(VideoData::Rgba { width: 66, height: 34, data }) = picture_of(&sample, true) else { panic!("no picture") };
+        out.set_state(gst::State::Null).unwrap();
+        assert_eq!(data.len(), 66 * 34 * 4);
+        assert!(data.chunks(4).all(|p| p[0] > 200 && p[1] < 60 && p[2] < 60 && p[3] == 255));
+        // Of two sizes, one after the other.
+        let back = gst::parse::launch("appsrc name=src format=time do-timestamp=true ! videoconvert ! video/x-raw,format=I420 ! appsink name=out sync=false").unwrap().downcast::<gst::Bin>().unwrap();
+        let src = back.by_name("src").unwrap().downcast::<gst_app::AppSrc>().unwrap();
+        let sink = back.by_name("out").unwrap().downcast::<gst_app::AppSink>().unwrap();
+        back.set_state(gst::State::Playing).unwrap();
+        for (w, h) in [(66, 34), (32, 64)] {
+            src.set_caps(Some(&rgba(w, h)));
+            src.push_buffer(gst::Buffer::from_slice(vec![128u8; (w * h * 4) as usize])).unwrap();
+            let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(10)).unwrap();
+            let info = gst_video::VideoInfo::from_caps(sample.caps().unwrap()).unwrap();
+            assert_eq!((info.width(), info.height()), (w, h));
+        }
+        back.set_state(gst::State::Null).unwrap();
     }
 
     /// Turning the phone during the call: the same pipeline follows.

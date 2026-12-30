@@ -1,0 +1,6 @@
+/* After vivid-own.css, if the accent colour is a light one, with black text on it: made
+   darker, our own messages would have white text, unlike everything else in that colour. */
+
+:root {
+  --own-message: var(--accent-bg-color);
+}
