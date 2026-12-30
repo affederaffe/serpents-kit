@@ -17,6 +17,7 @@ use crate::edit_bubble::EditBubble;
 use crate::recorder::{Meter, Recorder};
 use crate::slide::Slide;
 use crate::i18n::fl;
+use crate::icon_menu::Entry as MenuEntry;
 
 /// Messages put into the list on opening, and added per step when scrolling up.
 /// GTK's ListView builds widgets for up to ~200 of its items, not just the visible
@@ -100,6 +101,8 @@ pub struct ChatView {
     view: gtk::ListView,
     channel_list: gtk::ListBox,
     banner: gtk::Revealer,
+    /// The pinned messages, above the others.
+    pins: Rc<crate::pin_bar::PinBar>,
     /// Below the messages: where one writes, and what belongs to that.
     pub bottom: gtk::Box,
     /// Behind the messages; `themes` says what.
@@ -489,6 +492,8 @@ impl ChatView {
         drop_hint.add_css_class("title-2");
         list_area.add_overlay(&drop_hint);
         // Whatever comes: the title bar's buttons stay in the window.
+        let pins = crate::pin_bar::PinBar::new();
+        chat_box.append(&pins.root);
         chat_box.append(&crate::loose::Loose::cut(&list_area));
         {
             let adj = scroller.vadjustment();
@@ -571,6 +576,7 @@ impl ChatView {
             view,
             channel_list,
             banner,
+            pins,
             bottom,
             backdrop,
             banner_title,
@@ -637,6 +643,7 @@ impl ChatView {
         crate::drop::connect(ui, &self.drop_area, &self.drop_hint);
         crate::drop::connect_paste(ui, self.entry.view());
         crate::stickers::attach_panel(ui, &self.sticker_button);
+        self.pins.connect(ui);
         self.entry.connect_send(glib::clone!(
             #[strong] ui,
             move || ui.chat.send_current(&ui)
@@ -772,6 +779,13 @@ impl ChatView {
         self.current.borrow().clone()
     }
 
+    /// A message of `chat` changed, or went: perhaps it was pinned.
+    pub fn pins_changed(&self, ui: &Rc<Ui>, chat: &str) {
+        if self.current().as_deref() == Some(chat) {
+            self.pins.refresh(ui, Some(chat));
+        }
+    }
+
     pub fn open(&self, ui: &Rc<Ui>, jid: &str) {
         self.open_chat(ui, jid, None);
     }
@@ -806,6 +820,7 @@ impl ChatView {
         ui.sidebar.select_current(ui);
         self.banner.set_reveal_child(false);
         ui.themes.show_chat(ui, Some(jid));
+        self.pins.refresh(ui, Some(jid));
         self.stack.set_visible_child_name("chat");
         let callable = dialogs::can_call(ui, jid);
         self.call_button.set_visible(callable);
@@ -2560,7 +2575,7 @@ fn day_separator(day: &str) -> gtk::Widget {
 
 /// Reply preview: accent bar, sender in accent, up to three lines of text.
 /// "You" or the sender's name, for the reply frame above the composer.
-fn sender_label(ui: &Rc<Ui>, key: &MsgKey) -> String {
+pub fn sender_label(ui: &Rc<Ui>, key: &MsgKey) -> String {
     if key.from_me {
         return fl!("you");
     }
@@ -2625,7 +2640,7 @@ fn send_reaction(ui: &Rc<Ui>, key: &MsgKey, emoji: &str) {
 /// emoji chooser. Choosing your current reaction again removes it.
 /// Beside the bubble, while the pointer is over the message: react, reply, download (a
 /// file), edit (our own), and the message's menu.
-fn message_actions(ui: &Rc<Ui>, m: &ChatMessage, reacts: bool, menu: gio::Menu) -> gtk::Box {
+fn message_actions(ui: &Rc<Ui>, m: &ChatMessage, reacts: bool, menu: Rc<Vec<MenuEntry>>) -> gtk::Box {
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bar.set_valign(gtk::Align::Center);
     bar.add_css_class("msg-hover");
@@ -2675,8 +2690,8 @@ fn message_actions(ui: &Rc<Ui>, m: &ChatMessage, reacts: bool, menu: gio::Menu) 
     // The menu's widgets are built when it is first opened: a row is built
     // whenever it scrolls into view, a menu rarely.
     more.set_create_popup_func(move |b| {
-        if b.menu_model().is_none() {
-            b.set_menu_model(Some(&menu));
+        if b.popover().is_none() {
+            b.set_popover(Some(&crate::icon_menu::popover(&menu)));
         }
     });
     keep_shown_while_open(&more, &bar);
@@ -3401,58 +3416,61 @@ fn download_button(ui: &Rc<Ui>, m: &ChatMessage, label: &str) -> gtk::Button {
     b
 }
 
-fn attach_message_menu(ui: &Rc<Ui>, row: &gtk::Widget, anchor: &gtk::Box, m: &ChatMessage) -> gio::Menu {
-    let menu = gio::Menu::new();
-    let react = gio::Menu::new();
-    for (i, e) in QUICK_REACTIONS.iter().enumerate() {
-        react.append(Some(e), Some(&format!("msg.react-{i}")));
+/// The menus of a message, with their actions in `row`: returns the one for the button
+/// beside it. That has no entries for what has a button there, too (react, reply,
+/// download); the one for a right click on `anchor` does, as in a narrow window there is
+/// no room for buttons.
+fn attach_message_menu(ui: &Rc<Ui>, row: &gtk::Widget, anchor: &gtk::Box, m: &ChatMessage) -> Rc<Vec<MenuEntry>> {
+    let mut buttons = vec![
+        MenuEntry::new(fl!("reply"), "mail-reply-sender-symbolic", "blue", "msg.reply"),
+        {
+            let icon = crate::icon("reaction-add");
+            let mut react: Vec<MenuEntry> =
+                QUICK_REACTIONS.iter().enumerate().map(|(i, e)| MenuEntry::new(e.to_string(), &icon, "yellow", &format!("msg.react-{i}"))).collect();
+            react.push(MenuEntry::new(fl!("remove-reaction"), "edit-clear-symbolic", "red", "msg.unreact"));
+            MenuEntry::submenu(fl!("react"), &icon, "yellow", react)
+        },
+    ];
+    if has_file(m) {
+        buttons.push(MenuEntry::new(fl!("save-attachment"), "folder-download-symbolic", "teal", "msg.save"));
     }
-    react.append(Some(&fl!("remove-reaction")), Some("msg.unreact"));
-    menu.append(Some(&fl!("reply")), Some("msg.reply"));
-    menu.append_submenu(Some(&fl!("react")), &react);
+    let group = gio::SimpleActionGroup::new();
+    let mut menu = Vec::new();
+    if matches!(m.content, Content::Sticker { .. }) {
+        menu.extend(crate::stickers::message_menu(ui, m, &group));
+    }
     if m.content.text().is_some() {
-        menu.append(Some(&fl!("copy")), Some("msg.copy"));
+        menu.push(MenuEntry::new(fl!("copy"), "edit-copy-symbolic", "teal", "msg.copy"));
     }
     // View-once media is not passed on (WhatsApp does not allow it).
-    let view_once = m.content.is_view_once();
-    if !view_once {
-        menu.append(Some(&fl!("forward")), Some("msg.forward"));
+    if !m.content.is_view_once() {
+        menu.push(MenuEntry::new(fl!("forward"), "mail-forward-symbolic", "green", "msg.forward"));
     }
-    let pin = gio::Menu::new();
-    if m.pinned {
-        pin.append(Some(&fl!("unpin")), Some("msg.unpin"));
-    } else {
-        pin.append(Some(&fl!("pin-24-hours")), Some("msg.pin-day"));
-        pin.append(Some(&fl!("pin-7-days")), Some("msg.pin-week"));
-        pin.append(Some(&fl!("pin-30-days")), Some("msg.pin-month"));
-    }
-    if ui.backend.pins().is_some() {
-        menu.append_submenu(Some(&fl!("pin")), &pin);
+    if let Some(pins) = ui.backend.pins().filter(|_| !m.revoked && !matches!(m.content, Content::Call { .. } | Content::Notice { .. })) {
+        const ICON: &str = "view-pin-symbolic";
+        menu.push(if m.pinned {
+            MenuEntry::new(fl!("unpin"), ICON, "orange", "msg.unpin")
+        } else {
+            let durations = pins.durations().iter().map(|d| {
+                let (label, action) = pin_action(*d);
+                MenuEntry::new(label, if *d == PinDuration::Forever { ICON } else { "alarm-symbolic" }, "orange", &format!("msg.{action}"))
+            });
+            MenuEntry::submenu(fl!("pin"), ICON, "orange", durations.collect())
+        });
     }
     if ui.backend.stars().is_some() {
-        menu.append(Some(&if m.starred { fl!("unstar") } else { fl!("star") }), Some("msg.star"));
-    }
-    if has_file(m) {
-        menu.append(Some(&fl!("save-attachment")), Some("msg.save"));
+        let (label, icon) = if m.starred { (fl!("unstar"), "starred-symbolic") } else { (fl!("star"), "non-starred-symbolic") };
+        menu.push(MenuEntry::new(label, icon, "yellow", "msg.star"));
     }
     if ui.backend.can_edit(m) {
-        let edit = gio::MenuItem::new(Some(&fl!("edit")), Some("msg.edit"));
-        edit.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
-        menu.append_item(&edit);
+        menu.push(MenuEntry::if_enabled(fl!("edit"), "document-edit-symbolic", "orange", "msg.edit"));
     }
     if m.key.from_me && matches!(m.content, Content::Event { cancelled: false, .. }) {
-        menu.append(Some(&fl!("cancel-event")), Some("msg.cancel-event"));
+        menu.push(MenuEntry::new(fl!("cancel-event"), "window-close-symbolic", "red", "msg.cancel-event"));
     }
-    menu.append(Some(&fl!("info")), Some("msg.info"));
-    menu.append(Some(&fl!("delete-for-me")), Some("msg.delete-me"));
-    if m.key.from_me {
-        menu.append(Some(&fl!("delete-for-everyone")), Some("msg.delete-all"));
-    }
+    menu.push(MenuEntry::new(fl!("info"), "help-about-symbolic", "blue", "msg.info"));
+    menu.push(MenuEntry::new(fl!("delete"), "user-trash-symbolic", "red", "msg.delete"));
 
-    let group = gio::SimpleActionGroup::new();
-    if matches!(m.content, Content::Sticker { .. }) {
-        crate::stickers::message_menu(ui, m, &menu, &group);
-    }
     let add = |name: &str, f: MessageHandler| {
         let a = gio::SimpleAction::new(name, None);
         a.connect_activate(glib::clone!(
@@ -3490,8 +3508,8 @@ fn attach_message_menu(ui: &Rc<Ui>, row: &gtk::Widget, anchor: &gtk::Box, m: &Ch
         }
     }));
     add("forward", Box::new(|ui, m| dialogs::forward(ui, &m.key)));
-    for (name, d) in [("pin-day", PinDuration::Day), ("pin-week", PinDuration::Week), ("pin-month", PinDuration::Month)] {
-        add(name, Box::new(move |ui, m| {
+    for d in ui.backend.pins().map(|p| p.durations().to_vec()).unwrap_or_default() {
+        add(pin_action(d).1, Box::new(move |ui, m| {
             ui.spawn(glib::clone!(
                 #[strong(rename_to = backend)] ui.backend,
                 #[strong(rename_to = key)] m.key,
@@ -3499,13 +3517,7 @@ fn attach_message_menu(ui: &Rc<Ui>, row: &gtk::Widget, anchor: &gtk::Box, m: &Ch
             ), |_, _| {});
         }));
     }
-    add("unpin", Box::new(|ui, m| {
-        ui.spawn(glib::clone!(
-            #[strong(rename_to = backend)] ui.backend,
-            #[strong(rename_to = key)] m.key,
-            async move { backend.pins().supported()?.pin_message(&key, None).await }
-        ), |_, _| {});
-    }));
+    add("unpin", Box::new(|ui, m| crate::pin_bar::unpin(ui, &m.key)));
     add("star", Box::new(|ui, m| {
         let star = !m.starred;
         ui.spawn(glib::clone!(
@@ -3529,20 +3541,7 @@ fn attach_message_menu(ui: &Rc<Ui>, row: &gtk::Widget, anchor: &gtk::Box, m: &Ch
         ), |ui, _| ui.toast(fl!("event-cancelled-toast")));
     }));
     add("info", Box::new(dialogs::message_info));
-    add("delete-me", Box::new(|ui, m| {
-        ui.spawn(glib::clone!(
-            #[strong(rename_to = backend)] ui.backend,
-            #[strong(rename_to = key)] m.key,
-            async move { backend.delete_for_me(&key).await }
-        ), |_, _| {});
-    }));
-    add("delete-all", Box::new(|ui, m| {
-        ui.spawn(glib::clone!(
-            #[strong(rename_to = backend)] ui.backend,
-            #[strong(rename_to = key)] m.key,
-            async move { backend.revoke(&key).await }
-        ), |_, _| {});
-    }));
+    add("delete", Box::new(dialogs::delete_message));
     // A message gets too old to be edited while its row is there.
     if let Some(edit) = group.lookup_action("edit").and_downcast::<gio::SimpleAction>() {
         let pointer = gtk::EventControllerMotion::new();
@@ -3555,8 +3554,19 @@ fn attach_message_menu(ui: &Rc<Ui>, row: &gtk::Widget, anchor: &gtk::Box, m: &Ch
     }
     row.insert_action_group("msg", Some(&group));
 
-    crate::util::context_menu(anchor, menu.upcast_ref(), true);
-    menu
+    let all = buttons.into_iter().chain(menu.iter().cloned()).collect();
+    crate::icon_menu::on_right_click(anchor, Rc::new(all));
+    Rc::new(menu)
+}
+
+/// How pinning for so long is called, and its action.
+fn pin_action(d: PinDuration) -> (String, &'static str) {
+    match d {
+        PinDuration::Day => (fl!("pin-24-hours"), "pin-day"),
+        PinDuration::Week => (fl!("pin-7-days"), "pin-week"),
+        PinDuration::Month => (fl!("pin-30-days"), "pin-month"),
+        PinDuration::Forever => (fl!("pin-forever"), "pin-forever"),
+    }
 }
 
 // ------------------------------------------------------- conversation menu

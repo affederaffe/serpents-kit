@@ -1351,6 +1351,7 @@ impl Store {
             diesel::delete(messages::table.find((chat, id))).execute(db)?;
             diesel::delete(reactions::table.filter(reactions::chat.eq(chat)).filter(reactions::id.eq(id))).execute(db)?;
             diesel::delete(receipts::table.filter(receipts::chat.eq(chat)).filter(receipts::id.eq(id))).execute(db)?;
+            diesel::delete(notes::table.find(pin_note(chat, id, 0, 0).0)).execute(db)?;
             Ok(())
         })
     }
@@ -1949,6 +1950,76 @@ impl Store {
         Ok(found)
     }
 
+    // ------------------------------------------------------------ pinned messages
+
+    /// Pins a message in its chat since `at` until `until` (Unix seconds; 0: for ever). No
+    /// more than [`MOST_PINS`] are: returns those that had to go, the oldest pins.
+    pub fn pin_message(&self, chat: &str, id: &str, at: i64, until: i64) -> Result<Vec<MsgKey>> {
+        self.write(|db| {
+            let message = messages::table.find((chat, id)).filter(messages::revoked.eq(false));
+            if diesel::update(message).set(messages::pinned.eq(true)).execute(db)? > 0 {
+                let (key, value) = pin_note(chat, id, at, until);
+                diesel::replace_into(notes::table).values((notes::key.eq(key), notes::value.eq(value))).execute(db)?;
+            }
+            Ok(())
+        })?;
+        let over: Vec<MsgKey> = self.pinned_messages(chat)?.into_iter().skip(MOST_PINS).map(|m| m.key).collect();
+        for key in &over {
+            self.unpin_message(&key.chat, &key.id)?;
+        }
+        Ok(over)
+    }
+
+    /// Whether it was pinned.
+    pub fn unpin_message(&self, chat: &str, id: &str) -> Result<bool> {
+        self.write(|db| {
+            diesel::delete(notes::table.find(pin_note(chat, id, 0, 0).0)).execute(db)?;
+            let message = messages::table.find((chat, id)).filter(messages::pinned.eq(true));
+            Ok(diesel::update(message).set(messages::pinned.eq(false)).execute(db)? > 0)
+        })
+    }
+
+    /// The pinned messages of a chat, the last pinned one first.
+    pub fn pinned_messages(&self, chat: &str) -> Result<Vec<ChatMessage>> {
+        let rows = messages::table
+            .filter(messages::chat.eq(chat))
+            .filter(messages::pinned.eq(true))
+            .filter(messages::revoked.eq(false))
+            .select(MessageRow::as_select())
+            .load(&mut *self.rdb())?;
+        let mut pinned: Vec<(i64, ChatMessage)> = rows
+            .into_iter()
+            .map(ChatMessage::from)
+            .map(|m| (self.pin_times(&m.key).map_or(m.timestamp, |(at, _)| at), m))
+            .collect();
+        pinned.sort_by_key(|(at, m)| std::cmp::Reverse((*at, m.timestamp)));
+        Ok(pinned.into_iter().map(|(_, m)| m).collect())
+    }
+
+    /// Since when and until when a message is pinned.
+    fn pin_times(&self, key: &MsgKey) -> Option<(i64, i64)> {
+        let note = self.note(&pin_note(&key.chat, &key.id, 0, 0).0)?;
+        let (at, until) = note.split_once(' ')?;
+        Some((at.parse().ok()?, until.parse().ok()?))
+    }
+
+    /// Unpins what was pinned until `now` only; returns the messages.
+    pub fn end_pins(&self, now: i64) -> Result<Vec<MsgKey>> {
+        let pinned: Vec<(String, String, bool, Option<String>)> = messages::table
+            .filter(messages::pinned.eq(true))
+            .select((messages::chat, messages::id, messages::from_me, messages::sender))
+            .load(&mut *self.rdb())?;
+        let mut over = Vec::new();
+        for (chat, id, from_me, sender) in pinned {
+            let key = MsgKey { chat, id, from_me, sender };
+            if self.pin_times(&key).is_some_and(|(_, until)| until > 0 && until <= now) {
+                self.unpin_message(&key.chat, &key.id)?;
+                over.push(key);
+            }
+        }
+        Ok(over)
+    }
+
     /// Status updates of the last 24 hours, newest first.
     pub fn statuses(&self, now: i64) -> Result<Vec<ChatMessage>> {
         let rows = messages::table
@@ -2069,6 +2140,15 @@ fn upsert_call(db: &mut SqliteConnection, c: &CallRecord) -> Result<()> {
     }
     diesel::replace_into(calls::table).values(&call).execute(db)?;
     write_call_line(db, &call)
+}
+
+/// So many messages can be pinned in a chat, in all services.
+pub const MOST_PINS: usize = 3;
+
+/// The note (key and value) that says since when and until when a message is pinned: see
+/// [`Store::pin_message`]. For histories, which bring many at once.
+pub fn pin_note(chat: &str, id: &str, at: i64, until: i64) -> (String, String) {
+    (format!("pin {chat} {id}"), format!("{at} {until}"))
 }
 
 /// The id of the message that shows a call in its chat.
@@ -2707,6 +2787,37 @@ mod tests {
         assert_eq!(seen, [("L", vec!["L"]), ("P", vec!["P"]), ("both", vec!["L", "P"])]);
         assert!(store.messages(pn, 10, None).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_messages_end() {
+        let dir = std::env::temp_dir().join(format!("kit-test-message-pins-{}", std::process::id()));
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        let chat = "g@g.us";
+        store.ensure_chat(chat, Some("G"), ChatKind::Group).unwrap();
+        for i in 1..=5 {
+            store.insert_message(&text(chat, &format!("m{i}"), i, "Hello"), None).unwrap();
+        }
+        let ids = || store.pinned_messages(chat).unwrap().into_iter().map(|m| m.key.id).collect::<Vec<_>>();
+        assert!(store.pin_message(chat, "m1", 100, 200).unwrap().is_empty());
+        store.pin_message(chat, "m5", 90, 0).unwrap();
+        store.pin_message(chat, "m3", 110, 150).unwrap();
+        // By when they were pinned, not written; one not known is none.
+        store.pin_message(chat, "nothing", 1, 0).unwrap();
+        assert_eq!(ids(), ["m3", "m1", "m5"]);
+        // A fourth: the oldest pin goes.
+        assert_eq!(store.pin_message(chat, "m4", 120, 0).unwrap().iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), ["m5"]);
+        assert_eq!(ids(), ["m4", "m3", "m1"]);
+        // Pinned again, for longer.
+        store.pin_message(chat, "m1", 130, 300).unwrap();
+        assert_eq!(ids(), ["m1", "m4", "m3"]);
+        assert!(store.end_pins(149).unwrap().is_empty());
+        assert_eq!(store.end_pins(250).unwrap().iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), ["m3"]);
+        assert!(store.unpin_message(chat, "m4").unwrap() && !store.unpin_message(chat, "m4").unwrap());
+        // Deleted for everyone.
+        store.set_message_flag(chat, "m1", MessageFlag::Revoked, 1).unwrap();
+        assert!(ids().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -15,6 +15,7 @@ use serpents_core::{ChatMessage, Content, Sticker, StickerPackInfo};
 
 use crate::{Ui, util};
 use crate::i18n::fl;
+use crate::icon_menu::Entry;
 
 /// The sticker menu's icon: a note whose corner peels off.
 pub fn icon() -> String {
@@ -316,12 +317,25 @@ pub fn message_sticker(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
     overlay.upcast()
 }
 
-/// Menu entries for a sticker message (favourite), added to `menu`; their
-/// actions go into `group`.
-pub fn message_menu(ui: &Rc<Ui>, m: &ChatMessage, menu: &gio::Menu, group: &gio::SimpleActionGroup) {
-    let Some(stickers) = ui.backend.stickers() else { return };
+/// Menu entries for a sticker message (its pack, favourite); their actions go into `group`.
+pub fn message_menu(ui: &Rc<Ui>, m: &ChatMessage, group: &gio::SimpleActionGroup) -> Vec<Entry> {
+    let mut menu = Vec::new();
+    let Some(stickers) = ui.backend.stickers() else { return menu };
+    if let Some(sticker) = stickers.sticker_of_message(&m.key) {
+        let (label, icon) =
+            if sticker.favourite { (fl!("remove-from-favourites"), "starred-symbolic") } else { (fl!("add-to-favourites"), "non-starred-symbolic") };
+        menu.push(Entry::new(label, icon, "yellow", "msg.sticker-favourite"));
+        let action = gio::SimpleAction::new("sticker-favourite", None);
+        let fav = sticker.favourite;
+        action.connect_activate(glib::clone!(
+            #[strong] ui,
+            #[strong(rename_to = hash)] sticker.hash,
+            move |_, _| set_favourite(&ui, &hash, !fav)
+        ));
+        group.add_action(&action);
+    }
     if let Some(pack) = stickers.pack_of_message(&m.key) {
-        menu.insert(2, Some(&fl!("sticker-pack-view")), Some("msg.sticker-pack"));
+        menu.push(Entry::new(fl!("sticker-pack-view"), &icon(), "pink", "msg.sticker-pack"));
         let action = gio::SimpleAction::new("sticker-pack", None);
         action.connect_activate(glib::clone!(
             #[strong] ui,
@@ -329,18 +343,7 @@ pub fn message_menu(ui: &Rc<Ui>, m: &ChatMessage, menu: &gio::Menu, group: &gio:
         ));
         group.add_action(&action);
     }
-    let Some(sticker) = stickers.sticker_of_message(&m.key) else { return };
-    let label = if sticker.favourite { fl!("remove-from-favourites") } else { fl!("add-to-favourites") };
-    // After "Reply" and "React", as WhatsApp puts it near the top.
-    menu.insert(2, Some(&label), Some("msg.sticker-favourite"));
-    let action = gio::SimpleAction::new("sticker-favourite", None);
-    let fav = sticker.favourite;
-    action.connect_activate(glib::clone!(
-        #[strong] ui,
-        #[strong(rename_to = hash)] sticker.hash,
-        move |_, _| set_favourite(&ui, &hash, !fav)
-    ));
-    group.add_action(&action);
+    menu
 }
 
 fn set_favourite(ui: &Rc<Ui>, hash: &str, favourite: bool) {

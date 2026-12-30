@@ -29,6 +29,8 @@ for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/kit-walk" ] && break; sleep 0.1; d
 export SERPENTS_CAMERA="videotestsrc is-live=true pattern=smpte"
 export SERPENTS_SCREEN="videotestsrc is-live=true pattern=ball num-buffers=120"
 export SERPENTS_MICROPHONE="audiotestsrc is-live=true wave=red-noise volume=0.2"
+# What GTK's own dialogs remember is kept nowhere.
+export GSETTINGS_BACKEND=memory
 export WAYLAND_DISPLAY=kit-walk GDK_BACKEND=wayland XDG_CONFIG_HOME="$dir/config" LANG=en_US.UTF-8 GTK_A11Y=none
 unset LC_ALL LANGUAGE
 [ -n "$pictures" ] && all="$pictures/all" plain="$pictures/plain" link="$pictures/link" || all= plain= link=

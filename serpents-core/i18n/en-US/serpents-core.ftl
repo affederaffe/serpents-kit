@@ -305,6 +305,11 @@ info-disappearing-off = { $who ->
    *[none] Disappearing messages were turned off
 }
 info-keep-in-chat = Disappearing messages now support keeping messages in the chat
+info-pinned-message = { $who ->
+    [me] You pinned a message
+    [other] { $actor } pinned a message
+   *[none] A message was pinned
+}
 info-community-created = { $who ->
     [me] { $named ->
             [yes] You created the community “{ $value }”

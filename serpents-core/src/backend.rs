@@ -417,6 +417,10 @@ pub trait Stars: Send + Sync {
 pub trait Pins: Send + Sync {
     /// Pins (`Some(duration)`) or unpins (`None`) a message in its chat.
     async fn pin_message(&self, key: &MsgKey, duration: Option<PinDuration>) -> Result<()>;
+    /// For how long one can choose.
+    fn durations(&self) -> &[PinDuration] {
+        &[PinDuration::Day, PinDuration::Week, PinDuration::Month]
+    }
 }
 
 /// Sending someone's name and number.

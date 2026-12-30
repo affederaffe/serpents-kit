@@ -190,7 +190,7 @@ fn hiking(s: &mut Seed) -> Result<()> {
         },
         None,
     )?;
-    s.store.set_message_flag(g, &event, serpents_core::store::MessageFlag::Pinned, 1)?;
+    s.store.pin_message(g, &event, s.now, 0)?;
     s.add(
         g,
         "person:david",

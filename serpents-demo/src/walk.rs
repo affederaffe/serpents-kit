@@ -15,9 +15,9 @@ use crate::content::{GARDEN_NEWS, GARDEN_TOOLS, HIKING, STRANGER};
 static FAILURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// What only shows with the optional features: commands in menus.
-const OPTIONAL: [&str; 20] = [
+const OPTIONAL: [&str; 15] = [
     "app.new-group", "app.new-community", "app.join-group", "app.starred", "app.lists", "conv.favourite", "chat.favourite",
-    "chat.new-list", "msg.star", "msg.pin-day", "msg.pin-week", "msg.pin-month", "msg.sticker-favourite", "composer.sticker",
+    "chat.new-list", "composer.sticker",
     "composer.contact", "composer.location", "composer.poll", "composer.event", "app.new-call-link", "app.follow-channel",
 ];
 
@@ -585,6 +585,61 @@ async fn drop_files(w: &adw::ApplicationWindow) {
     pause(300).await;
 }
 
+/// The menu of the button beside a message: an icon with each entry, and nothing that has a
+/// button there itself. Deleting asks for whom.
+async fn message_menu(w: &adw::ApplicationWindow, all: bool) {
+    let ours = by_the_door(w);
+    let mut row = ours.parent();
+    while let Some(r) = row.clone().filter(|r| !r.has_css_class("message-row")) {
+        row = r.parent();
+    }
+    let more = all_of_hidden::<gtk::MenuButton>(&row.expect("its row")).into_iter().find(|b| b.icon_name().is_some_and(|i| i == "view-more-horizontal-symbolic")).expect("its menu's button");
+    more.popup();
+    pause(1_200).await;
+    let menu = more.popover().expect("its menu");
+    let entries: Vec<(String, bool)> = all_of::<gtk::Button>(&menu)
+        .iter()
+        .map(|b| (all_of::<gtk::Label>(b).first().map(|l| l.text().to_string()).unwrap_or_default(), all_of::<gtk::Image>(b).first().is_some_and(|i| i.icon_name().is_some())))
+        .collect();
+    let names: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
+    let expected: &[&str] = if all { &["Copy", "Forward", "Pin", "Star", "Info", "Delete"] } else { &["Copy", "Forward", "Info", "Delete"] };
+    check(&format!("the message's menu: {names:?}"), names == expected && entries.iter().all(|e| e.1));
+    picture_of(&menu, "message menu").await;
+    more.popdown();
+    pause(300).await;
+
+    menu_command(&ours, "msg.delete");
+    pause(1_000).await;
+    let asks = window().visible_dialog().expect("the question");
+    check("for whom to delete", ["Cancel", "Delete for me", "Delete for everyone"].iter().all(|t| button(&asks, t).is_some()));
+    picture("delete a message").await;
+    button(&asks, "Cancel").expect("a way out").emit_clicked();
+    pause(700).await;
+    check("still there", window().visible_dialog().is_none() && label(w, "by the door").is_some());
+}
+
+/// Pinned messages, in the bar above the others.
+async fn pins(w: &adw::ApplicationWindow) {
+    let bar = || all_of::<gtk::Box>(w).into_iter().find(|b| b.has_css_class("pin-bar"));
+    check("nothing is pinned", bar().is_none());
+    menu_command(&by_the_door(w), "msg.pin-day");
+    check("a pinned message", shows(w, "Pinned message").await && bar().is_some_and(|b| label(&b, "You: ").is_some() && label(&b, "by the door").is_some()));
+    picture("pinned message").await;
+    menu_command(&label(w, "Another line").expect("our message"), "msg.pin-week");
+    pause(600).await;
+    let shown = |text: &str| bar().is_some_and(|b| label(&b, text).is_some());
+    check("the last one first", shown("Pinned message 1 of 2") && shown("Another line"));
+    let go = || all_of::<gtk::Button>(&bar().expect("the bar")).into_iter().find(|b| !b.has_css_class("circular")).expect("the one to go there").emit_clicked();
+    go();
+    pause(600).await;
+    check("then the next", shown("Pinned message 2 of 2") && shown("by the door"));
+    for left in [true, false] {
+        button(&bar().expect("the bar"), "window-close").expect("a button to unpin").emit_clicked();
+        pause(700).await;
+        check("unpinned", bar().is_some() == left);
+    }
+}
+
 /// A selection goes with a click elsewhere, but not with one on it.
 async fn selections(w: &adw::ApplicationWindow) {
     let click = w.observe_controllers().iter::<glib::Object>().flatten().filter_map(|c| c.downcast::<gtk::GestureClick>().ok()).find(|c| c.name().is_some_and(|n| n == "let-go")).expect("what sees the clicks");
@@ -1114,14 +1169,13 @@ async fn walk(all: bool) {
         pause(500).await;
     }
     check("an old message is not edited any more", !edits(&by_the_door(&w)) && edits(&label(&w, "Another line").expect("our message")));
+    message_menu(&w, all).await;
     record(&w).await;
     widths(&w).await;
     if all {
-        for name in ["msg.star", "msg.pin-day"] {
-            // Drawn anew each time.
-            menu_command(&by_the_door(&w), name);
-            pause(300).await;
-        }
+        menu_command(&by_the_door(&w), "msg.star");
+        pause(300).await;
+        pins(&w).await;
         dialog("starred messages", "by the door", || command("starred", None)).await;
     }
 

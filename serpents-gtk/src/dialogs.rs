@@ -69,6 +69,37 @@ pub(crate) async fn confirm(ui: &Rc<Ui>, heading: &str, body: &str, ok: &str) ->
     dialog.choose_future(Some(&ui.window)).await == "ok"
 }
 
+/// Asks for whom a message is to be deleted, and does it.
+pub fn delete_message(ui: &Rc<Ui>, m: &ChatMessage) {
+    let dialog = adw::AlertDialog::new(Some(&fl!("delete-message-question")), Some(&fl!("delete-message-body")));
+    dialog.add_response("cancel", &fl!("cancel"));
+    dialog.add_response("me", &fl!("delete-for-me"));
+    dialog.set_response_appearance("me", adw::ResponseAppearance::Destructive);
+    if m.key.from_me {
+        dialog.add_response("all", &fl!("delete-for-everyone"));
+        dialog.set_response_appearance("all", adw::ResponseAppearance::Destructive);
+    }
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    dialog.connect_response(None, glib::clone!(
+        #[strong] ui,
+        #[strong(rename_to = key)] m.key,
+        move |_, response| {
+            let everyone = match response {
+                "me" => false,
+                "all" => true,
+                _ => return,
+            };
+            ui.spawn(glib::clone!(
+                #[strong(rename_to = backend)] ui.backend,
+                #[strong] key,
+                async move { if everyone { backend.revoke(&key).await } else { backend.delete_for_me(&key).await } }
+            ), |_, _| {});
+        }
+    ));
+    dialog.present(Some(&ui.window));
+}
+
 /// Contact picker (known contacts and direct chats) with search.
 pub(crate) async fn pick_contacts(ui: &Rc<Ui>, heading: &str, ok: &str, multiple: bool) -> Option<Vec<String>> {
     let people = pickable(ui.backend.store());

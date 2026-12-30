@@ -895,7 +895,17 @@ impl Stars for Demo {
 #[async_trait]
 impl Pins for Demo {
     async fn pin_message(&self, key: &MsgKey, duration: Option<PinDuration>) -> Result<()> {
-        self.inner.store.set_message_flag(&key.chat, &key.id, MessageFlag::Pinned, duration.is_some().into())?;
+        match duration {
+            Some(d) => {
+                let until = d.seconds().map_or(0, |s| now() + i64::from(s));
+                for gone in self.inner.store.pin_message(&key.chat, &key.id, now(), until)? {
+                    self.inner.changed(&gone.chat, &gone.id);
+                }
+            }
+            None => {
+                self.inner.store.unpin_message(&key.chat, &key.id)?;
+            }
+        }
         self.inner.changed(&key.chat, &key.id);
         Ok(())
     }

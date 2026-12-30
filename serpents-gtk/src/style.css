@@ -752,3 +752,27 @@ window.spacious popover.menu modelbutton {
 .tray > viewport > box {
   padding-bottom: 6px;
 }
+
+/* Menus with an icon beside each entry (icon_menu.rs), like GTK's own otherwise. */
+popover.icon-menu > contents {
+  padding: 6px;
+}
+popover.icon-menu button {
+  min-height: 20px;
+  padding: 6px 12px;
+  border-radius: 6px;
+}
+popover.icon-menu button:not(.heading) {
+  font-weight: normal;
+}
+
+/* The pinned messages, above the others. */
+.pin-bar {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-color);
+  background-color: var(--headerbar-bg-color);
+}
+.pin-bar button:not(.circular) {
+  padding: 4px 8px;
+  font-weight: normal;
+}

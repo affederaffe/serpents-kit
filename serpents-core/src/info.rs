@@ -72,6 +72,8 @@ pub enum InfoKind {
     // Disappearing messages: `value` is the timer in seconds, 0 = off.
     Disappearing,
     KeepInChat,
+    /// Someone pinned a message.
+    PinnedMessage,
     // Communities.
     CommunityCreated,
     AddedToCommunity,
@@ -200,6 +202,7 @@ impl Info {
                 }
             }
             KeepInChat => fl!("info-keep-in-chat"),
+            PinnedMessage => fl!("info-pinned-message", who = who, actor = actor),
             CommunityCreated => fl!("info-community-created", who = who, actor = actor, value = value, named = named),
             AddedToCommunity => fl!("info-added-to-community", who = who, actor = actor, value = value, named = named),
             RemovedFromCommunity => fl!("info-removed-from-community", who = who, actor = actor, value = value, named = named),

@@ -14,6 +14,7 @@ mod floating;
 mod hfw_bin;
 mod i18n;
 mod chat_view;
+mod icon_menu;
 mod image_view;
 mod lightbox;
 mod logger;
@@ -22,6 +23,7 @@ mod loose;
 mod notify;
 mod media_view;
 mod panes;
+mod pin_bar;
 mod player;
 mod dialogs;
 mod prefs;
@@ -226,6 +228,16 @@ impl Ui {
         }
     }
 
+    /// Unpins messages whose time is over. Every device does that by itself.
+    fn end_pins(self: &Rc<Self>) {
+        let store = self.backend.store();
+        for key in store.end_pins(util::now()).unwrap_or_default() {
+            if let Ok(Some(m)) = store.message(&key.chat, &key.id) {
+                self.handle(Event::MessageChanged(m));
+            }
+        }
+    }
+
     pub fn toast(&self, text: impl AsRef<str>) {
         self.toasts.add_toast(adw::Toast::new(text.as_ref()));
     }
@@ -388,9 +400,13 @@ impl Ui {
             Event::NewMessage(m) => self.handle_batch(vec![Event::NewMessage(m)]),
             Event::MessageChanged(m) => {
                 self.chat.replace_message(self, &m);
+                self.chat.pins_changed(self, &m.key.chat);
                 self.notifier.message_changed(self, &m);
             }
-            Event::MessageRemoved(k) => self.chat.remove_message(&k),
+            Event::MessageRemoved(k) => {
+                self.chat.remove_message(&k);
+                self.chat.pins_changed(self, &k.chat);
+            }
             Event::Activity { chat, sender, activity } => self.chat.show_activity(self, &chat, &sender, activity),
             Event::Presence { jid, online, last_seen } => self.chat.show_presence(&jid, online, last_seen),
             Event::StatusPosted(_) | Event::StatusesChanged => self.sidebar.reload_status(self),
@@ -670,6 +686,15 @@ fn build_ui(app: &adw::Application) {
     ));
 
     install_actions(app, &ui);
+    // Pins that end, to the minute.
+    glib::timeout_add_seconds_local(20, glib::clone!(
+        #[weak] ui,
+        #[upgrade_or] glib::ControlFlow::Break,
+        move || {
+            ui.end_pins();
+            glib::ControlFlow::Continue
+        }
+    ));
     // Drafts are saved when leaving a chat; closing the app leaves the open one.
     window.connect_close_request(glib::clone!(
         #[strong] ui,

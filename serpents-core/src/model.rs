@@ -803,6 +803,21 @@ pub enum PinDuration {
     Day,
     Week,
     Month,
+    /// Until someone unpins it.
+    Forever,
+}
+
+impl PinDuration {
+    /// In seconds; `None`: without an end.
+    pub fn seconds(self) -> Option<u32> {
+        const DAY: u32 = 24 * 60 * 60;
+        match self {
+            PinDuration::Day => Some(DAY),
+            PinDuration::Week => Some(7 * DAY),
+            PinDuration::Month => Some(30 * DAY),
+            PinDuration::Forever => None,
+        }
+    }
 }
 
 /// Privacy setting categories exposed in the UI.
