@@ -53,6 +53,15 @@ impl Touchpad {
         }
     }
 
+    /// The same while another one is held down.
+    pub async fn key_with(&self, held: u32, keysym: u32) {
+        self.send("NotifyKeyboardKeysym", (held, true).to_variant()).await;
+        glib::timeout_future(Duration::from_millis(40)).await;
+        self.key(keysym).await;
+        self.send("NotifyKeyboardKeysym", (held, false).to_variant()).await;
+        glib::timeout_future(Duration::from_millis(40)).await;
+    }
+
     /// Two fingers move by `dy` in each of `steps` steps, and let go.
     pub async fn fling(&self, dy: f64, steps: u32) {
         for _ in 0..steps {

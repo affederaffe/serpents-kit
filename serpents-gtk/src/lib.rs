@@ -27,7 +27,9 @@ mod media_view;
 mod panes;
 mod pin_bar;
 mod player;
+mod desktop_search;
 mod dialogs;
+mod go_to;
 mod prefs;
 mod qr_code;
 mod recorder;
@@ -76,6 +78,8 @@ pub struct App {
     /// Whether there is an account linked already, or a code has to be shown.
     pub linked: fn(&Config) -> bool,
     pub start: Start,
+    /// Opens the database without anything else, to look into it.
+    pub open: fn(&Config) -> serpents_core::Result<serpents_core::store::Store>,
     pub texts: Texts,
     /// Privacy switches only this app has.
     pub switches: fn() -> Vec<Switch>,
@@ -716,6 +720,7 @@ fn build_ui(app: &adw::Application) {
     ));
 
     install_actions(app, &ui);
+    desktop_search::window_opened(app, &ui);
     // Pins that end, to the minute.
     glib::timeout_add_seconds_local(20, glib::clone!(
         #[weak] ui,
@@ -774,7 +779,8 @@ type UiAction = fn(&Rc<Ui>);
 type TargetAction = fn(&Rc<Ui>, &str);
 
 fn install_actions(app: &adw::Application, ui: &Rc<Ui>) {
-    let actions: [(&str, UiAction); 14] = [
+    let actions: [(&str, UiAction); 15] = [
+        ("go-to", |ui| go_to::show(ui, "")),
         ("quit", |ui| ui.quit()),
         ("search", sidebar::search),
         ("lists", dialogs::manage_lists),
@@ -859,6 +865,7 @@ fn install_actions(app: &adw::Application, ui: &Rc<Ui>) {
     app.add_action(&about);
     app.set_accels_for_action("app.new-chat", &["<Control>n"]);
     app.set_accels_for_action("app.search", &["<Control>f"]);
+    app.set_accels_for_action("app.go-to", &["<Control>k"]);
     app.set_accels_for_action("app.quit", &["<Control>q"]);
     app.set_accels_for_action("app.preferences", &["<Control>comma"]);
 }
@@ -882,7 +889,7 @@ pub fn run(app: App, args: &[String]) -> glib::ExitCode {
     } else {
         gtk::gio::ApplicationFlags::empty()
     };
-    let app = adw::Application::builder().application_id(crate::app().id).flags(flags).build();
+    let app: adw::Application = desktop_search::Application::new(crate::app().id, flags).upcast();
     app.connect_startup(|_| {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(include_str!("style.css"));
@@ -911,6 +918,7 @@ pub(crate) mod tests {
             icons: "",
             linked: |_| false,
             start: |_| Err(serpents_core::Fault::App.into()),
+            open: |_| Err(serpents_core::Fault::App.into()),
             texts: Texts { scan_hint: String::new, privacy_note: String::new, about: String::new, empty_note: String::new },
             switches: Vec::new,
             harmless: &[],

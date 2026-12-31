@@ -1238,9 +1238,9 @@ impl Store {
         })
     }
 
-    /// Photos without a preview, not downloaded either, newest first: those a
-    /// first-scan preview could still be fetched for (see `crate::backend::Backend::prefetch_previews`).
-    pub fn photos_without_preview(&self, limit: u32) -> Result<Vec<(MsgKey, Vec<u8>)>> {
+    /// Photos sent since `since` without a preview, not downloaded either, newest first:
+    /// those a first-scan preview could still be fetched for.
+    pub fn photos_without_preview(&self, since: i64, limit: u32) -> Result<Vec<(MsgKey, Vec<u8>)>> {
         type Row = (String, String, bool, Option<String>, Vec<u8>);
         let rows: Vec<Row> = messages::table
             .filter(messages::raw.is_not_null())
@@ -1248,6 +1248,7 @@ impl Store {
             .filter(messages::media_path.is_null())
             .filter(messages::body.like(IMAGE))
             .filter(messages::body.like("%\"thumbnail\":[]%"))
+            .filter(messages::ts.ge(since))
             .filter(messages::body.not_like(VIEW_ONCE))
             .order(messages::ts.desc())
             .limit(limit.into())
@@ -1256,8 +1257,9 @@ impl Store {
         Ok(rows.into_iter().map(|(chat, id, from_me, sender, raw)| (MsgKey { chat, id, from_me, sender }, raw)).collect())
     }
 
-    /// Messages with a file that is not here, newest first; not those to be seen once.
-    pub fn files_missing(&self) -> Result<Vec<MsgKey>> {
+    /// Messages since `since` with a file that is not here, newest first; not those to be
+    /// seen once.
+    pub fn files_missing(&self, since: i64) -> Result<Vec<MsgKey>> {
         type Row = (String, String, bool, Option<String>);
         let kinds = [IMAGE, VIDEO, AUDIO, DOCUMENT, STICKER].map(|kind| messages::body.like(kind));
         let [image, video, audio, document, sticker] = kinds;
@@ -1266,6 +1268,7 @@ impl Store {
             .filter(messages::revoked.eq(false))
             .filter(messages::media_path.is_null())
             .filter(image.or(video).or(audio).or(document).or(sticker))
+            .filter(messages::ts.ge(since))
             .filter(messages::body.not_like(VIEW_ONCE))
             .order(messages::ts.desc())
             .select((messages::chat, messages::id, messages::from_me, messages::sender))
@@ -2672,7 +2675,7 @@ mod tests {
         let mut m = text(chat, "lost", 70, "");
         m.content = document;
         store.insert_message(&m, None).unwrap();
-        let ids: Vec<String> = store.files_missing().unwrap().into_iter().map(|k| k.id).collect();
+        let ids: Vec<String> = store.files_missing(0).unwrap().into_iter().map(|k| k.id).collect();
         assert_eq!(ids, ["s", "d", "a"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }

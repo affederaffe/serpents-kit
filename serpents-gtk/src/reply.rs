@@ -8,7 +8,7 @@ use gtk::glib;
 
 use crate::composer::Composer;
 use crate::i18n::fl;
-use crate::{Ui, util};
+use crate::Ui;
 
 /// How many of the unread messages it shows.
 const LINES: usize = 4;
@@ -124,5 +124,5 @@ fn unread(ui: &Ui, chat: &serpents_core::ChatSummary) -> String {
     let store = ui.backend.store();
     let count = (chat.unread as usize).clamp(1, LINES) as u32;
     let messages = store.messages(&chat.jid, count, None).unwrap_or_default();
-    messages.iter().map(|m| crate::notify::line(ui, m)).map(|l| util::one_line(&l)).collect::<Vec<_>>().join("\n")
+    messages.iter().map(|m| crate::notify::line(ui, m)).collect::<Vec<_>>().join("\n")
 }

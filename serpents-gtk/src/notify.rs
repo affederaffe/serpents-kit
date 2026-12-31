@@ -30,7 +30,6 @@ const LATE_CHATS: usize = 3;
 /// Missed calls older than this are only in the call list.
 const MISSED_CALL_SECS: i64 = 86_400;
 const LINES: usize = 4;
-const LINE_CHARS: usize = 200;
 const LATE_ID: &str = "late-messages";
 
 pub struct Notifier {
@@ -344,28 +343,28 @@ fn keep_unread(lines: &mut Vec<(String, String)>, unread: &HashSet<String>) -> (
 }
 
 pub fn line(ui: &Ui, m: &ChatMessage) -> String {
-    let text = util::one_line(&m.preview());
-    let mut line = match &m.key.sender {
+    // All of it: how much is shown is the desktop's business.
+    let text = util::whole_line(&m.preview());
+    match &m.key.sender {
         Some(sender) => fl!("notification-group-line", name = ui.backend.store().display_name(sender), text = text),
         None => text,
-    };
-    if let Some((end, _)) = line.char_indices().nth(LINE_CHARS) {
-        line.truncate(end);
-        line.push('…');
     }
-    line
 }
 
 /// The cached profile picture. The portal takes the picture itself, the other
 /// services its file.
 fn avatar(ui: &Ui, jid: &str) -> Option<gio::Icon> {
-    if ui.backend.store().is_announcements_group(jid) {
+    picture(ui.backend.store(), jid)
+}
+
+pub fn picture(store: &serpents_core::store::Store, jid: &str) -> Option<gio::Icon> {
+    if store.is_announcements_group(jid) {
         return Some(gio::ThemedIcon::new(&crate::avatars::megaphone_icon()).upcast());
     }
-    if ui.backend.store().is_me(jid) {
+    if store.is_me(jid) {
         return Some(gio::ThemedIcon::new(crate::avatars::NOTE_ICON).upcast());
     }
-    let (_, path, _) = ui.backend.store().avatar(jid)?;
+    let (_, path, _) = store.avatar(jid)?;
     let path = path?;
     if ashpd::is_sandboxed() {
         let bytes = std::fs::read(&path).ok()?;

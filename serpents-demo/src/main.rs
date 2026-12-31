@@ -60,6 +60,7 @@ fn main() -> glib::ExitCode {
             }
             Ok((Arc::new(demo), events))
         },
+        open: |_| Err(serpents_core::Fault::App.into()),
         texts: Texts {
             scan_hint: || "Nothing to scan: this goes on by itself.".into(),
             privacy_note: || "Made-up chats. Nothing is sent anywhere.".into(),

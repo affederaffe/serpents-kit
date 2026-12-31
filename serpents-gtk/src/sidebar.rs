@@ -67,6 +67,8 @@ pub struct Sidebar {
     /// Bumped per reload / per search, so late worker results are dropped.
     reload_generation: Cell<u64>,
     search_generation: Cell<u64>,
+    /// Return was pressed in the search, and nothing found yet: the first that is.
+    open_when_found: Cell<bool>,
     /// The next redraw replaces every row, not only the changed ones.
     rebuild_all: Cell<bool>,
     /// These pages do not show the latest: built when they are next shown.
@@ -85,7 +87,7 @@ type SearchKey = (Option<String>, String);
 
 /// One row of the chat list.
 #[derive(Clone, PartialEq)]
-enum SideEntry {
+pub enum SideEntry {
     /// `sender`: who wrote the last message, in a group.
     Chat { chat: Box<ChatSummary>, name: String, sender: Option<String> },
     /// Found in the address book, without a chat above.
@@ -341,6 +343,7 @@ impl Sidebar {
             drafts_first: Cell::new(serpents_core::Config::default_for_user().appearance.drafts_first),
             reload_generation: Cell::new(0),
             rebuild_all: Cell::new(false),
+            open_when_found: Cell::new(false),
             calls_old: Cell::new(true),
             communities_old: Cell::new(true),
             rows: Cell::new(FIRST_ROWS),
@@ -351,47 +354,8 @@ impl Sidebar {
 
     /// Builds chat rows on demand; a click (selection) opens the chat.
     fn connect_chat_list(&self, ui: &Rc<Ui>) {
-        let factory = gtk::SignalListItemFactory::new();
-        factory.connect_setup(|_, item| {
-            if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
-                item.set_child(Some(&adw::Bin::new()));
-            }
-        });
-        // The factory lives in the list, which `Ui` owns: hold `Ui` weakly.
-        let weak = Rc::downgrade(ui);
-        factory.connect_bind(move |_, item| {
-            let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
-            let (Some(ui), Some(bin), Some(obj)) = (
-                weak.upgrade(),
-                item.child().and_downcast::<adw::Bin>(),
-                item.item().and_downcast::<glib::BoxedAnyObject>(),
-            ) else {
-                return;
-            };
-            let widget = match &*obj.borrow::<SideEntry>() {
-                SideEntry::Chat { chat, name, sender } => {
-                    // The open chat's text is in the composer, not a draft to point at.
-                    let draft = Some(&chat.jid)
-                        .filter(|j| ui.chat.current().as_ref() != Some(*j))
-                        .and_then(|j| ui.sidebar.draft(j));
-                    let typing = ui.chat.typing_text(&ui, &chat.jid);
-                    chat_row(&ui, chat, name, sender.as_deref(), typing.as_deref(), draft.as_deref())
-                }
-                SideEntry::Contact(c) => contact_row(&ui, c),
-                SideEntry::Hit { ts, title, text, query, .. } => hit_row(*ts, title, text, query),
-                SideEntry::Nothing => nothing_row(),
-            };
-            let only_text = matches!(&*obj.borrow::<SideEntry>(), SideEntry::Nothing);
-            item.set_selectable(!only_text);
-            item.set_activatable(!only_text);
-            bin.set_child(Some(&widget));
-        });
-        factory.connect_unbind(|_, item| {
-            if let Some(bin) = item.downcast_ref::<gtk::ListItem>().and_then(|i| i.child()).and_downcast::<adw::Bin>() {
-                bin.set_child(None::<&gtk::Widget>);
-            }
-        });
-        self.chat_list.set_factory(Some(&factory));
+        self.chat_list.set_factory(Some(&factory(ui)));
+
 
         self.chat_selection.connect_selection_changed(glib::clone!(
             #[weak] ui,
@@ -487,6 +451,19 @@ impl Sidebar {
         self.selecting.set(was);
     }
 
+    /// No chats: none yet, or not read yet.
+    pub fn is_empty(&self) -> bool {
+        self.chats.borrow().is_empty()
+    }
+
+    fn open_first(&self, ui: &Rc<Ui>) -> bool {
+        let first = self.chat_model.item(0).and_downcast::<glib::BoxedAnyObject>().map(|o| o.borrow::<SideEntry>().clone());
+        let Some(entry) = first.filter(|e| *e != SideEntry::Nothing) else { return false };
+        open_entry(ui, &entry);
+        ui.chat.focus_composer();
+        true
+    }
+
     pub fn connect(&self, ui: &Rc<Ui>) {
         self.filter.connect_active_name_notify(glib::clone!(
             #[strong] ui,
@@ -495,11 +472,29 @@ impl Sidebar {
                 ui.sidebar.render_chats(&ui);
             }
         ));
+        self.search.connect_changed(glib::clone!(
+            #[strong] ui,
+            move |_| ui.sidebar.open_when_found.set(false)
+        ));
         self.search.connect_search_changed(glib::clone!(
             #[strong] ui,
             move |_| {
                 ui.sidebar.to_top.set(true);
                 ui.sidebar.render_chats(&ui);
+            }
+        ));
+        // Return opens the first of what was found; also if it is pressed before the list
+        // has followed what was typed.
+        self.search.connect_activate(glib::clone!(
+            #[strong] ui,
+            move |search| {
+                if search.text().trim().is_empty() {
+                    return;
+                }
+                ui.sidebar.render_chats(&ui);
+                // Messages are still being looked for.
+                let waits = ui.sidebar.one_chat_found() || !ui.sidebar.open_first(&ui);
+                ui.sidebar.open_when_found.set(waits);
             }
         ));
         // Escape ends the search.
@@ -813,8 +808,14 @@ impl Sidebar {
 
     /// The chat rows the current filter and search show, in order.
     fn chat_entries(&self, ui: &Rc<Ui>) -> Vec<SideEntry> {
-        let query = self.search.text().to_lowercase();
         let filter = self.filter.active_name().map(|s| s.to_string()).unwrap_or_else(|| "all".into());
+        self.matching(ui, &self.search.text(), &filter)
+    }
+
+    /// Chats and people with `query` in their names, among those `filter` lets through; all
+    /// without a query.
+    pub fn matching(&self, ui: &Rc<Ui>, query: &str, filter: &str) -> Vec<SideEntry> {
+        let query = query.to_lowercase();
         let list_members: Option<Vec<String>> = filter
             .strip_prefix("list:")
             .and_then(|id| self.lists.borrow().iter().find(|l| l.id == id).map(|l| l.chats.clone()));
@@ -827,7 +828,7 @@ impl Sidebar {
             if matches!(c.kind, ChatKind::Community | ChatKind::Status | ChatKind::Newsletter) {
                 continue;
             }
-            let keep = match filter.as_str() {
+            let keep = match filter {
                 "unread" => c.unread > 0 && !c.archived,
                 "favourites" => c.favourite,
                 "groups" => c.kind == ChatKind::Group && !c.archived,
@@ -836,7 +837,7 @@ impl Sidebar {
                 _ => !c.archived,
             };
             // Nothing written yet: only when searched for, or put in this list.
-            if query.is_empty() && matches!(filter.as_str(), "all" | "unread" | "archived") && self.unwritten(ui, c) {
+            if query.is_empty() && matches!(filter, "all" | "unread" | "archived") && self.unwritten(ui, c) {
                 continue;
             }
             let name = self.name_of(ui, c);
@@ -875,16 +876,13 @@ impl Sidebar {
     }
 
     fn render_chats(&self, ui: &Rc<Ui>) {
-        /// Messages shown at most, from all chats and from one.
-        const FOUND: usize = 50;
-        const FOUND_IN_CHAT: usize = 200;
         let query = self.search.text().trim().to_lowercase();
         let only = self.search_in.borrow().clone();
         let one_chat = self.one_chat_found();
         self.filter.set_visible(!one_chat);
         let generation = self.search_generation.get() + 1;
         self.search_generation.set(generation);
-        let searches = one_chat || (only.is_none() && query.len() >= 3);
+        let searches = one_chat || (only.is_none() && query.len() >= MESSAGES_FROM);
         let key: SearchKey = (only, query);
         // What the same search found before stays until the new answer.
         let known = searches && self.found.borrow().0 == key;
@@ -918,29 +916,7 @@ impl Sidebar {
             async move {
                 let job = gio::spawn_blocking(move || {
                     let (only, query) = &key;
-                    let limit = if one_chat { FOUND_IN_CHAT } else { FOUND };
-                    let mut titles = std::collections::HashMap::new();
-                    let mut hits: Vec<_> = store
-                        .search(query, only.as_deref(), limit)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(m, text)| {
-                            let of = match (&m.key.sender, one_chat) {
-                                (_, true) if m.key.from_me => serpents_core::info::ME.to_string(),
-                                (Some(sender), true) => sender.clone(),
-                                _ => m.key.chat.clone(),
-                            };
-                            let title = titles
-                                .entry(of)
-                                .or_insert_with_key(|of| match store.chat(of).ok().flatten() {
-                                    // Named as in the chat list.
-                                    Some(c) if !one_chat => chat_name(&store, None, &c),
-                                    _ => short_name(&store, of),
-                                })
-                                .clone();
-                            SideEntry::Hit { chat: m.key.chat, id: m.key.id, ts: m.timestamp, title, text, query: query.clone() }
-                        })
-                        .collect();
+                    let mut hits = find_messages(&store, only.as_deref(), query);
                     if one_chat && hits.is_empty() {
                         hits.push(SideEntry::Nothing);
                     }
@@ -955,6 +931,9 @@ impl Sidebar {
                 entries.extend(found.1.iter().cloned());
                 sidebar.found.replace(found);
                 sidebar.set_chat_entries(&ui, entries);
+                if sidebar.open_when_found.replace(false) {
+                    sidebar.open_first(&ui);
+                }
             }
         ));
     }
@@ -1285,7 +1264,7 @@ impl Sidebar {
 
 /// [`display_name`] without `Ui`, for worker threads.
 /// `names`: everyone's at once, when naming many.
-fn chat_name(store: &serpents_core::store::Store, names: Option<&serpents_core::store::Names>, c: &ChatSummary) -> String {
+pub fn chat_name(store: &serpents_core::store::Store, names: Option<&serpents_core::store::Names>, c: &ChatSummary) -> String {
     if store.is_me(&c.jid) {
         return fl!("note-to-self");
     }
@@ -1597,6 +1576,84 @@ pub fn favourite_entry(is: bool, action: &str) -> Entry {
     Entry::new(label, icon, "yellow", action)
 }
 
+/// Builds the rows of a list of [`SideEntry`]s (in `glib::BoxedAnyObject`s).
+pub fn factory(ui: &Rc<Ui>) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
+            item.set_child(Some(&adw::Bin::new()));
+        }
+    });
+    // The factory lives in the list, which `Ui` owns: hold `Ui` weakly.
+    let weak = Rc::downgrade(ui);
+    factory.connect_bind(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+        let (Some(ui), Some(bin), Some(obj)) = (
+            weak.upgrade(),
+            item.child().and_downcast::<adw::Bin>(),
+            item.item().and_downcast::<glib::BoxedAnyObject>(),
+        ) else {
+            return;
+        };
+        let widget = match &*obj.borrow::<SideEntry>() {
+            SideEntry::Chat { chat, name, sender } => {
+                // The open chat's text is in the composer, not a draft to point at.
+                let draft = Some(&chat.jid)
+                    .filter(|j| ui.chat.current().as_ref() != Some(*j))
+                    .and_then(|j| ui.sidebar.draft(j));
+                let typing = ui.chat.typing_text(&ui, &chat.jid);
+                chat_row(&ui, chat, name, sender.as_deref(), typing.as_deref(), draft.as_deref())
+            }
+            SideEntry::Contact(c) => contact_row(&ui, c),
+            SideEntry::Hit { ts, title, text, query, .. } => hit_row(*ts, title, text, query),
+            SideEntry::Nothing => nothing_row(),
+        };
+        let only_text = matches!(&*obj.borrow::<SideEntry>(), SideEntry::Nothing);
+        item.set_selectable(!only_text);
+        item.set_activatable(!only_text);
+        bin.set_child(Some(&widget));
+    });
+    factory.connect_unbind(|_, item| {
+        if let Some(bin) = item.downcast_ref::<gtk::ListItem>().and_then(|i| i.child()).and_downcast::<adw::Bin>() {
+            bin.set_child(None::<&gtk::Widget>);
+        }
+    });
+    factory
+}
+
+/// From so many letters on, messages are looked for, too.
+pub const MESSAGES_FROM: usize = 3;
+/// Messages shown at most, from all chats and from one.
+const FOUND: usize = 50;
+const FOUND_IN_CHAT: usize = 200;
+
+/// Looks for messages with `query` (lower case) in all chats, or in `only` one. Slow: for a
+/// worker thread.
+pub fn find_messages(store: &serpents_core::store::Store, only: Option<&str>, query: &str) -> Vec<SideEntry> {
+    let one_chat = only.is_some();
+    let mut titles = std::collections::HashMap::new();
+    let found = store.search(query, only, if one_chat { FOUND_IN_CHAT } else { FOUND }).unwrap_or_default();
+    found
+        .into_iter()
+        .map(|(m, text)| {
+            let of = match (&m.key.sender, one_chat) {
+                (_, true) if m.key.from_me => serpents_core::info::ME.to_string(),
+                (Some(sender), true) => sender.clone(),
+                _ => m.key.chat.clone(),
+            };
+            let title = titles
+                .entry(of)
+                .or_insert_with_key(|of| match store.chat(of).ok().flatten() {
+                    // Named as in the chat list.
+                    Some(c) if !one_chat => chat_name(store, None, &c),
+                    _ => short_name(store, of),
+                })
+                .clone();
+            SideEntry::Hit { chat: m.key.chat, id: m.key.id, ts: m.timestamp, title, text, query: query.to_string() }
+        })
+        .collect()
+}
+
 /// So many letters of a chat's last message are shown where the pointer rests on it.
 const HINT: usize = 1_000;
 /// So many people who are not saved are found at most.
@@ -1625,7 +1682,7 @@ fn contact_row(ui: &Rc<Ui>, c: &serpents_core::SavedContact) -> gtk::Widget {
 }
 
 /// Opens what a row of the chat list stands for.
-fn open_entry(ui: &Rc<Ui>, entry: &SideEntry) {
+pub fn open_entry(ui: &Rc<Ui>, entry: &SideEntry) {
     match entry {
         SideEntry::Chat { chat, .. } => ui.chat.open(ui, &chat.jid),
         SideEntry::Contact(c) => ui.chat.open(ui, &c.jid),

@@ -122,8 +122,9 @@ fn inline_size(m: &ChatMessage, thumb: Option<&gdk::Texture>) -> (i32, i32) {
     (width as i32, height as i32)
 }
 
-/// Over a photo or sticker the service's servers dropped: the download's size, as
-/// WhatsApp shows it, on a button that asks the phone ([`show_expired`]); a
+/// Over a photo or sticker that does not come by itself ([`comes_by_itself`], or the
+/// service's servers dropped it): the download's size, as
+/// WhatsApp shows it, on a button that gets it, from the phone if need be ([`show_expired`]); a
 /// spinner takes its place until the file is here ([`show_loading`]). The
 /// click is the picture's.
 pub fn phone_badge(size: u64) -> gtk::Stack {
@@ -132,7 +133,7 @@ pub fn phone_badge(size: u64) -> gtk::Stack {
         button.add_css_class(c);
     }
     button.append(&gtk::Image::from_icon_name("folder-download-symbolic"));
-    let label = if size > 0 { glib::format_size(size).to_string() } else { fl!("load-from-phone") };
+    let label = if size > 0 { glib::format_size(size).to_string() } else { fl!("download") };
     button.append(&gtk::Label::new(Some(&label)));
     let spinner = adw::Spinner::new();
     spinner.set_size_request(40, 40);
@@ -149,6 +150,15 @@ pub fn phone_badge(size: u64) -> gtk::Stack {
     badge.set_can_target(false);
     badge.set_visible(false);
     badge
+}
+
+fn is_here(m: &ChatMessage) -> bool {
+    m.media_path.as_deref().is_some_and(|p| std::path::Path::new(p).exists())
+}
+
+/// Whether the file of `m` is got when the message is seen, or only with a click.
+pub fn comes_by_itself(m: &ChatMessage) -> bool {
+    is_here(m) || m.timestamp >= serpents_core::service::media_since(util::now())
 }
 
 /// The photo inside a message bubble.
@@ -189,8 +199,11 @@ pub fn inline(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
     frame.add_overlay(&loading);
     STAND_INS.with_borrow_mut(|s| s.insert(key.clone(), thumb));
     // Fetched meanwhile, by another way than a click on it.
-    if m.media_path.as_deref().is_some_and(|p| std::path::Path::new(p).exists()) {
+    if is_here(m) {
         FAILED.with_borrow_mut(|f| f.remove(&key));
+    } else if cached(&key).is_none() && !comes_by_itself(m) {
+        // The button, from the start.
+        FAILED.with_borrow_mut(|f| *f.entry(key.clone()).or_insert(true));
     }
     if FROM_PHONE.with_borrow(|p| p.contains(&key)) {
         show_stand_in(&key, &pic);

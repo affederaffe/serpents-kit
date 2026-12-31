@@ -82,6 +82,12 @@ pub fn one_line(text: &str) -> String {
     shortened(&joined(text), LINE)
 }
 
+/// The same with all of its text. Only a "word" of so many letters that none is one is
+/// cut: the desktop would freeze on it as we did ([`has_endless_word`]).
+pub fn whole_line(text: &str) -> String {
+    text.split_whitespace().map(|w| shortened(w, LINE)).collect::<Vec<_>>().join(" ")
+}
+
 /// No line on a screen has so many letters.
 const LINE: usize = 500;
 
@@ -423,7 +429,7 @@ pub fn fixed_size(child: &impl IsA<gtk::Widget>, width: i32, height: i32) -> gtk
 
 #[cfg(test)]
 mod tests {
-    use super::{cut, found_in, has_endless_word, message_markup, mute_choices, one_line};
+    use super::{cut, found_in, has_endless_word, message_markup, mute_choices, one_line, whole_line};
     use serpents_core::{StyledRange, TextStyle};
 
     fn linkify(text: &str) -> String {
@@ -437,6 +443,9 @@ mod tests {
         assert_eq!((one_line(&joke).chars().count(), one_line("a\n b").as_str()), (501, "a b"));
         assert_eq!(found_in(&format!("{joke} needle {joke}"), "needle").matches('=').count(), 16 - 1 + 500 - 1);
         assert_eq!((cut("short", 10), cut(&joke, 3_000)), (5, 3_000));
+        let long = "word ".repeat(9_000);
+        assert_eq!(whole_line(&long), long.trim_end());
+        assert_eq!(whole_line(&format!("see\n{joke} there")).chars().count(), 4 + 501 + 6);
         // At a space; never in the middle of a letter, or of a link.
         assert_eq!(cut("some words and more of them", 21), 20);
         assert_eq!(cut(&"é".repeat(30), 20), 40);

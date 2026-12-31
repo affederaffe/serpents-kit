@@ -69,6 +69,8 @@ pub struct PrivacyConfig {
     pub notification_text: bool,
     /// Go on without a window when it is closed, so that messages still arrive.
     pub background: bool,
+    /// Offer chats in the desktop's own search.
+    pub desktop_search: bool,
     /// Switches only one app has, by a name of its own ([`Self::extra`]).
     #[serde(flatten)]
     pub extra: BTreeMap<String, bool>,
@@ -90,6 +92,7 @@ impl Default for PrivacyConfig {
             notifications: true,
             notification_text: true,
             background: false,
+            desktop_search: true,
             extra: BTreeMap::new(),
         }
     }

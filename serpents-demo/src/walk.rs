@@ -975,6 +975,107 @@ async fn old_photo(w: &adw::ApplicationWindow) {
     check("down again", shows(w, "by the door").await);
 }
 
+/// Whether the open chat is the one with this name.
+fn header_shows(w: &adw::ApplicationWindow, name: &str) -> bool {
+    all_of::<adw::HeaderBar>(w).iter().any(|h| label(h, name).is_some())
+}
+
+/// Ctrl+K, with the keys only.
+async fn go_to(w: &adw::ApplicationWindow, keys: &crate::fling::Touchpad) {
+    const CTRL: u32 = 0xffe3;
+    const DOWN: u32 = 0xff54;
+    const UP: u32 = 0xff52;
+    const RETURN: u32 = 0xff0d;
+    const ESCAPE: u32 = 0xff1b;
+    let open_dialog = || w.visible_dialog().filter(|d| d.widget_name() == "go-to");
+    keys.key_with(CTRL, u32::from('k')).await;
+    pause(700).await;
+    let dialog = open_dialog().expect("the dialog");
+    let list = all_of::<gtk::ListView>(&dialog).into_iter().next().expect("its list");
+    let selection = list.model().and_downcast::<gtk::SingleSelection>().expect("one selected");
+    check(&format!("Ctrl+K: {} chats", selection.n_items()), selection.n_items() > 5 && selection.selected() == 0);
+    picture("go to").await;
+    // The middle of the window.
+    let b = all_of::<gtk::SearchEntry>(&dialog)[0].compute_bounds(w).expect("a place");
+    check("in the middle", (b.x() + b.width() / 2.0 - w.width() as f32 / 2.0).abs() < 4.0);
+    for key in [DOWN, DOWN, UP] {
+        keys.key(key).await;
+    }
+    check("up and down", selection.selected() == 1);
+    for letter in "anna".chars() {
+        keys.key(u32::from(letter)).await;
+    }
+    pause(900).await;
+    let named = all_of::<gtk::Label>(&list).iter().any(|l| l.text() == "Anna Berger");
+    check("typed", all_of::<gtk::SearchEntry>(&dialog)[0].text() == "anna" && selection.selected() == 0 && named);
+    picture("go to anna").await;
+    keys.key(RETURN).await;
+    pause(900).await;
+    check("Return goes there", open_dialog().is_none() && header_shows(w, "Anna Berger"));
+    let writes = gtk::prelude::GtkWindowExt::focus(w).is_some_and(|f| f.is::<gtk::TextView>());
+    check("and one can write", writes);
+    // A message in another chat.
+    keys.key_with(CTRL, u32::from('k')).await;
+    pause(400).await;
+    let field = all_of::<gtk::SearchEntry>(&open_dialog().expect("again"))[0].clone();
+    field.set_text("rucksack");
+    pause(900).await;
+    keys.key(RETURN).await;
+    pause(900).await;
+    let found = all_of::<gtk::Widget>(w).into_iter().filter(|r| r.has_css_class("found")).any(|r| label(&r, "ucksack").is_some());
+    check("to a message", open_dialog().is_none() && found);
+    for close in [ESCAPE, 0] {
+        keys.key_with(CTRL, u32::from('k')).await;
+        pause(500).await;
+        check("open again", open_dialog().is_some());
+        if close == 0 { keys.key_with(CTRL, u32::from('k')).await } else { keys.key(close).await }
+        pause(500).await;
+        check("closed", open_dialog().is_none());
+    }
+}
+
+/// What GNOME's and KDE's searches ask, over D-Bus.
+async fn desktop_search(w: &adw::ApplicationWindow) {
+    let app = gio::Application::default().expect("the app");
+    let Some(bus) = app.dbus_connection() else { return fail("no D-Bus".to_string()) };
+    let me = bus.unique_name();
+    let base = format!("/{}/SearchProvider", app.application_id().unwrap_or_default().replace('.', "/").replace('-', "_"));
+    let ask = async |path: &str, interface: &str, method: &str, values: Option<glib::Variant>| {
+        match bus.call_future(me.as_deref(), path, interface, method, values.as_ref(), None, gio::DBusCallFlags::NONE, 5_000).await {
+            Ok(v) => Some(v),
+            Err(e) => {
+                fail(format!("{method}: {e}"));
+                None
+            }
+        }
+    };
+    let gnome = async |method: &str, values: glib::Variant| ask(&base, "org.gnome.Shell.SearchProvider2", method, Some(values)).await;
+    let ids = |v: Option<glib::Variant>| v.map(|v| v.child_value(0).get::<Vec<String>>().unwrap_or_default()).unwrap_or_default();
+    let first = ids(gnome("GetInitialResultSet", (vec!["ber"],).to_variant()).await);
+    let next = ids(gnome("GetSubsearchResultSet", (first.clone(), vec!["berger", "ann"]).to_variant()).await);
+    check(&format!("GNOME finds {first:?}, then {next:?}"), first.contains(&"person:anna".into()) && next == ["person:anna"]);
+    let by_own_name = ids(gnome("GetInitialResultSet", (vec!["ivy"],).to_variant()).await);
+    check("by the name they chose", by_own_name == ["person:ivy"]);
+    let metas = gnome("GetResultMetas", (vec!["person:anna"],).to_variant()).await.expect("metas");
+    let meta = glib::VariantDict::new(Some(&metas.child_value(0).child_value(0)));
+    check("with name and picture", meta.lookup::<String>("name").ok().flatten().as_deref() == Some("Anna Berger") && meta.contains("icon") && meta.contains("description"));
+    gnome("ActivateResult", ("person:anna", vec!["ann"], 0u32).to_variant()).await;
+    pause(700).await;
+    check("GNOME opens the chat", header_shows(w, "Anna Berger"));
+    let kde = "org.kde.krunner1";
+    let matches = ask("/runner", kde, "Match", Some(("carla ros",).to_variant())).await.expect("matches").child_value(0);
+    check("KDE finds one", matches.n_children() == 1 && matches.child_value(0).child_value(1).get::<String>().as_deref() == Some("Carla Rossi"));
+    ask("/runner", kde, "Actions", None).await;
+    ask("/runner", kde, "Run", Some(("person:carla", "").to_variant())).await;
+    pause(700).await;
+    check("KDE opens the chat", header_shows(w, "Carla Rossi"));
+    gnome("LaunchSearch", (vec!["ben"], 0u32).to_variant()).await;
+    pause(700).await;
+    let search = w.visible_dialog().filter(|d| d.widget_name() == "go-to");
+    check("more in the app", search.is_some_and(|d| all_of::<gtk::SearchEntry>(&d)[0].text() == "ben"));
+    close_dialogs().await;
+}
+
 /// Answering from a notification, and going on without the window.
 async fn reply_and_background(w: &adw::ApplicationWindow) {
     let small = || gtk::Window::list_toplevels().into_iter().filter_map(|t| t.downcast::<adw::Window>().ok()).find(|t| t.is_visible());
@@ -1514,6 +1615,11 @@ async fn walk(all: bool) {
     }
     field.set_text("ivy");
     check("a chat by the chosen name", shows(&stack, "000009").await);
+    // Return opens the first, also before the list has followed.
+    field.set_text("carla");
+    field.emit_by_name::<()>("activate", &[]);
+    pause(700).await;
+    check("Return opens the first chat", header_shows(&w, "Carla Rossi"));
     field.set_text("sandoval");
     check("a stranger by the chosen name", shows(&stack, "000010").await && label(&stack, "~Kim Sandoval").is_some());
     picture("search by the chosen name").await;
@@ -1536,6 +1642,7 @@ async fn walk(all: bool) {
     }
 
     close_the_sync_card(&w).await;
+    desktop_search(&w).await;
     narrow(&w).await;
     reply_and_background(&w).await;
 
@@ -1655,6 +1762,10 @@ async fn fling() {
     pause(600).await;
     check(&format!("Escape ends the search ({field:.0} px from the top)"), !find.is_active() && w.visible_dialog().is_some() && (1.0..300.0).contains(&field));
     close_dialogs().await;
+    open("person:grace", "Counting 600").await;
+    pause(1_500).await;
+
+    go_to(&w, &touchpad).await;
     open("person:grace", "Counting 600").await;
     pause(1_500).await;
 

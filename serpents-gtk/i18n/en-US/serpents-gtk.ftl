@@ -45,9 +45,8 @@ blocked = Blocked
 
 ## image_view.rs
 view-photo = View photo
-load-from-phone = Load from phone
 asking-your-phone = Asking your phone…
-photo-expired-hint = No longer on { $service }’s servers: click to get it from your phone
+photo-expired-hint = Click to download. If { $service } no longer has it, it comes from your phone.
 you = You
 preview-from = { $sender }: { $message }
 # strftime format of the photo viewer's date
@@ -888,3 +887,14 @@ show-in-chat = Show in chat
 # Group info: looking for a member
 search-members = Search members
 no-members-found = Nobody found
+
+# Going to a chat with Ctrl+K
+go-to = Go to…
+go-to-placeholder = Where to?
+nothing-found = Nothing found
+
+# The desktop's own search
+desktop-search = Chats in the desktop’s search
+desktop-search-subtitle = Finds them by name in GNOME’s overview or in KRunner. Locked chats are never shown.
+open-chat = Open chat
+group-chat = Group

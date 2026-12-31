@@ -295,7 +295,13 @@ pub fn message_sticker(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
             }
         )
     };
-    let started = std::cell::Cell::new(false);
+    let started = std::cell::Cell::new(!crate::image_view::comes_by_itself(m));
+    if started.get() {
+        hide_placeholder(&pic);
+        pic.add_css_class("blurred");
+        pic.set_cursor_from_name(Some("pointer"));
+        show_expired(&pic, badge.upcast_ref());
+    }
     pic.connect_map(glib::clone!(
         #[strong] load,
         move |_| {

@@ -114,6 +114,8 @@ fn general_page(ui: &Rc<Ui>, config: &Rc<RefCell<Config>>) -> adw::PreferencesPa
         }
         ui.background.set(p.background);
     }));
+    let text = (fl!("desktop-search"), fl!("desktop-search-subtitle"));
+    app.add(&switch(ui, config, text, |p| p.desktop_search, |p, v| p.desktop_search = v, |_, _| {}));
     let drafts = adw::SwitchRow::builder().title(fl!("drafts-first")).subtitle(fl!("drafts-first-subtitle")).active(ui.sidebar.drafts_first()).build();
     drafts.connect_active_notify(glib::clone!(
         #[strong] ui,

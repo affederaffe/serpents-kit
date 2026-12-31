@@ -49,6 +49,16 @@ pub trait Service: Send + Sync {
     fn trusts_own_names(&self) -> bool {
         false
     }
+    /// For how many days a file is got without being asked for, as the service's own apps
+    /// do: about as long as its servers keep one. Older ones come with a click.
+    fn media_days(&self) -> i64 {
+        30
+    }
+}
+
+/// Since when files are got by themselves, at `now` (Unix seconds).
+pub fn media_since(now: i64) -> i64 {
+    now - get().media_days() * 86_400
 }
 
 /// For the texts that name them: whether this service says "story" or "status".
