@@ -67,6 +67,13 @@ enum PhoneHistory {
     Exhausted,
 }
 
+/// A text of more letters than this is shown in parts: [`BEGINNING`] first, then [`MORE`]
+/// with every click. Laying out a row takes the longer the more text it has, and it is
+/// done often.
+const LONG: usize = 5_000;
+const BEGINNING: usize = 3_000;
+const MORE: usize = 10_000;
+
 /// How long to wait for the phone before trying the other address, then giving up.
 const PHONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -149,6 +156,8 @@ pub struct ChatView {
     coming_newer: RefCell<VecDeque<glib::BoxedAnyObject>>,
     /// Whether rows are being put in, frame by frame.
     feeding: Cell<bool>,
+    /// By message: how many letters of a long text are shown.
+    read_on: RefCell<HashMap<String, usize>>,
     /// With `coming_newer`, the list gets to the newest message.
     newer_to_end: Cell<bool>,
     coast: std::cell::OnceCell<Rc<crate::coast::Coast>>,
@@ -629,6 +638,7 @@ impl ChatView {
             coming_older: RefCell::default(),
             coming_newer: RefCell::default(),
             feeding: Cell::new(false),
+            read_on: Default::default(),
             newer_to_end: Cell::new(false),
             coast: std::cell::OnceCell::new(),
             opened_unseen: Cell::new(false),
@@ -843,6 +853,7 @@ impl ChatView {
         }
         let previous = self.current.replace(Some(jid.to_string()));
         if previous.as_deref() != Some(jid) {
+            self.read_on.borrow_mut().clear();
             if let Some(prev) = &previous {
                 self.save_draft(ui, prev);
                 // Its row shows the draft now that the chat is closed.
@@ -1164,7 +1175,14 @@ impl ChatView {
             if let Some(child) = scroller.child() {
                 let weak = weak.clone();
                 let _ = self.coast.set(crate::coast::Coast::attach(&scroller, &child, move |top| {
-                    weak.upgrade().is_none_or(|ui| if top { ui.chat.phone.get() == PhoneHistory::Exhausted } else { ui.chat.at_end.get() })
+                    let Some(ui) = weak.upgrade() else { return true };
+                    let ended = if top { ui.chat.phone.get() == PhoneHistory::Exhausted } else { ui.chat.at_end.get() };
+                    // The list can be at its edge without having got there by scrolling. It
+                    // does not move then, which is what else reads more.
+                    if !ended {
+                        glib::idle_add_local_once(move || if top { ui.chat.load_older_from_cache(&ui) } else { ui.chat.load_newer_from_cache(&ui) });
+                    }
+                    ended
                 }));
             }
             let last = Cell::new(0.0);
@@ -1826,6 +1844,16 @@ impl ChatView {
         }
     }
 
+    /// Builds a message's row anew.
+    fn redraw(&self, id: &str) {
+        let Some(old) = self.rows.borrow().get(id).cloned() else { return };
+        if let Some((pos, m)) = self.position_of(&old).zip(message_of(&old)) {
+            let obj = glib::BoxedAnyObject::new(Entry::Message(Box::new(m)));
+            self.rows.borrow_mut().insert(id.to_string(), obj.clone());
+            self.model.splice(pos, 1, &[obj]);
+        }
+    }
+
     /// Re-reads every loaded message of an open group chat, so sender names follow
     /// newly learnt phone numbers and push names. Only visible rows are rebuilt.
     /// A group sender's name, and the name they gave themselves when they are
@@ -2067,7 +2095,7 @@ impl ChatView {
         self.reply_to.replace(Some(key.clone()));
         self.banner_title.set_label(&sender_label(ui, key));
         self.banner_text.set_label(&util::one_line(preview));
-        self.banner_text.set_tooltip_text(Some(preview.trim()));
+        self.banner_text.set_tooltip_text(Some(&util::shortened(preview.trim(), LONG)));
         self.banner.set_reveal_child(true);
         self.refresh_marked(ui, previous.as_ref(), Some(key));
         self.entry.grab_focus();
@@ -2762,7 +2790,8 @@ fn quote_block(ui: &Rc<Ui>, q: &serpents_core::Quoted) -> gtk::Box {
     name.set_xalign(0.0);
     name.set_ellipsize(gtk::pango::EllipsizeMode::End);
     block.append(&name);
-    let text = util::words(Some(&q.text()));
+    // Three lines of it are seen.
+    let text = util::words(Some(&util::shortened(&q.text(), 500)));
     text.set_xalign(0.0);
     text.set_wrap(true);
     text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
@@ -3106,8 +3135,7 @@ fn message_text(t: &str, styles: &[StyledRange]) -> gtk::Label {
     let l = util::words(None);
     l.set_markup(&util::message_markup(&text, &styles, false));
     on_reveal(&l, move |l| l.set_markup(&util::message_markup(&text, &styles, true)));
-    l.set_wrap(true);
-    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    util::wrap_words(&l, t);
     l.set_xalign(0.0);
     l.set_selectable(true);
     l.set_max_width_chars(60);
@@ -3224,6 +3252,31 @@ fn content_widget(ui: &Rc<Ui>, m: &ChatMessage, footer: &gtk::Box) -> (gtk::Widg
     // For text the message ends with: the time joins it.
     let placed = Cell::new(false);
     let last_text = |t: &str| {
+        let t = t.trim_end();
+        // Of a very long one the beginning, and more of it on request.
+        let shown = ui.chat.read_on.borrow().get(&m.key.id).copied();
+        let end = if shown.is_none() && t.chars().nth(LONG).is_none() { t.len() } else { util::cut(t, shown.unwrap_or(BEGINNING)) };
+        if end < t.len() {
+            let part = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            part.append(&message_text(&t[..end], &m.styles));
+            let more = gtk::Button::with_label(&fl!("read-more"));
+            more.add_css_class("flat");
+            more.set_halign(gtk::Align::Start);
+            let (id, next) = (m.key.id.clone(), t[..end].chars().count() + MORE);
+            more.connect_clicked(glib::clone!(
+                #[weak] ui,
+                move |_| {
+                    ui.chat.read_on.borrow_mut().insert(id.clone(), next);
+                    ui.chat.redraw(&id);
+                }
+            ));
+            part.append(&more);
+            return part.upcast::<gtk::Widget>();
+        }
+        // Looking for the time's place takes several layouts.
+        if shown.is_some() {
+            return text_label(t);
+        }
         placed.set(true);
         crate::timed_text::TimedText::new(&message_text(t, &m.styles), footer).upcast::<gtk::Widget>()
     };

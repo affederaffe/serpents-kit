@@ -58,7 +58,7 @@ X
 sed -n '1,/^unset LC_ALL/p' "$dir/inside.sh" > "$dir/alone.sh"
 cat >> "$dir/alone.sh" <<'X'
 result=0
-DEMO_DATA_DIR="$dir/fling" timeout 100 "$demo" --walk --fling > "$dir/fling.log" 2>&1 || result=1
+DEMO_DATA_DIR="$dir/fling" timeout 130 "$demo" --walk --fling > "$dir/fling.log" 2>&1 || result=1
 kill $screen
 exit $result
 X

@@ -600,6 +600,7 @@ reaction-sent = Reaction sent
 message-edited = edited · { $time }
 menu = Menu
 load-older-messages = Load older messages
+read-more = Read more
 loading-older-from-phone = Loading older messages from your phone…
 phone-did-not-answer = Your phone didn’t answer. Is it online?
 try-again = Try again

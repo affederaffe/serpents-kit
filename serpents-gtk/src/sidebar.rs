@@ -1460,7 +1460,7 @@ fn chat_row(
     preview.set_ellipsize(gtk::pango::EllipsizeMode::End);
     preview.set_single_line_mode(true);
     if !full.is_empty() {
-        preview.set_tooltip_text(Some(full));
+        preview.set_tooltip_text(Some(&util::shortened(full, HINT)));
     }
     if !preview.has_css_class("typing") {
         preview.add_css_class("dim-label");
@@ -1597,6 +1597,8 @@ pub fn favourite_entry(is: bool, action: &str) -> Entry {
     Entry::new(label, icon, "yellow", action)
 }
 
+/// So many letters of a chat's last message are shown where the pointer rests on it.
+const HINT: usize = 1_000;
 /// So many people who are not saved are found at most.
 const STRANGERS: usize = 30;
 

@@ -29,7 +29,8 @@ pub struct Coast {
 
 impl Coast {
     /// For `list`, the child of `scroller`. `ends` says whether the list really ends at
-    /// its top (`true`) or bottom (`false`): there, GTK shows that it does.
+    /// its top (`true`) or bottom (`false`): there, GTK shows that it does. It is asked
+    /// when someone scrolls on at that edge.
     pub fn attach(scroller: &gtk::ScrolledWindow, list: &impl IsA<gtk::Widget>, ends: impl Fn(bool) -> bool + 'static) -> Rc<Self> {
         let this = Rc::new(Self {
             list: list.clone().upcast(),
@@ -49,7 +50,8 @@ impl Coast {
             move |c, _, dy| {
                 this.stop();
                 // A wheel's steps are GTK's.
-                if c.unit() != gtk::gdk::ScrollUnit::Surface || this.at_edge(dy < 0.0) && ends(dy < 0.0) {
+                let ended = this.at_edge(dy < 0.0) && ends(dy < 0.0);
+                if c.unit() != gtk::gdk::ScrollUnit::Surface || ended {
                     return glib::Propagation::Proceed;
                 }
                 this.adjustment.set_value(this.adjustment.value() + dy * PIXELS);

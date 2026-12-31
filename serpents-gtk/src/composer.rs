@@ -16,7 +16,6 @@ pub struct Composer {
 impl Composer {
     pub fn new(placeholder: &str) -> Self {
         let view = gtk::TextView::builder()
-            .wrap_mode(gtk::WrapMode::WordChar)
             .accepts_tab(false)
             .hexpand(true)
             .top_margin(8)
@@ -25,6 +24,7 @@ impl Composer {
             .right_margin(12)
             .build();
         view.add_css_class("composer-text");
+        crate::util::wrap_typed(&view);
         view.update_property(&[gtk::accessible::Property::Placeholder(placeholder)]);
         // Not scrollable while the text fits: the box grows with it instead.
         let scroller = gtk::ScrolledWindow::builder()

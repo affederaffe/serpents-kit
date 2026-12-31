@@ -76,9 +76,66 @@ pub fn texture_from_bytes(bytes: &[u8]) -> Option<gdk::Texture> {
 
 
 /// Collapses every run of whitespace (including newlines) into one space, so
-/// a preview always occupies exactly one ellipsized line.
+/// a preview always occupies exactly one ellipsized line. No more of it than such a
+/// line can show.
 pub fn one_line(text: &str) -> String {
+    shortened(&joined(text), LINE)
+}
+
+/// No line on a screen has so many letters.
+const LINE: usize = 500;
+
+fn joined(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// At most `most` letters of `text`, for where it is only hinted at: laying out all of a
+/// very long one takes too long.
+pub fn shortened(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+/// Whether `text` has a "word" longer than any real one, such as a line of a thousand `=`.
+/// If its letters join, Pango shapes all that is left of the word for every line it
+/// breaks between letters because there was no better place: 45,000 take 20 seconds,
+/// each time. Where it may break anywhere, it is quick.
+fn has_endless_word(text: &str) -> bool {
+    text.split_whitespace().any(|w| w.len() > LINE)
+}
+
+/// Lets `label` break its lines between words, or within one that is too long.
+pub fn wrap_words(label: &gtk::Label, text: &str) {
+    label.set_wrap(true);
+    label.set_wrap_mode(if has_endless_word(text) { gtk::pango::WrapMode::Char } else { gtk::pango::WrapMode::WordChar });
+}
+
+/// The same for what is typed (or pasted) in `view`.
+pub fn wrap_typed(view: &gtk::TextView) {
+    view.set_wrap_mode(gtk::WrapMode::WordChar);
+    view.buffer().connect_changed(glib::clone!(
+        #[weak] view,
+        move |b| {
+            let endless = has_endless_word(&b.text(&b.start_iter(), &b.end_iter(), false));
+            view.set_wrap_mode(if endless { gtk::WrapMode::Char } else { gtk::WrapMode::WordChar });
+        }
+    ));
+}
+
+/// Where to end the first `most` letters of `text`: at a space, if there is one near, and
+/// not within a link, which would lead elsewhere.
+pub fn cut(text: &str, most: usize) -> usize {
+    let Some((end, _)) = text.char_indices().nth(most) else { return text.len() };
+    let link = text[..end].rfind(char::is_whitespace).map_or(0, |at| at + 1);
+    let word = &text[link..text[end..].find(char::is_whitespace).map_or(text.len(), |at| end + at)];
+    if text[link..end].chars().count() < most / 4 {
+        return link;
+    }
+    let mut finder = linkify::LinkFinder::new();
+    finder.url_must_have_scheme(false);
+    finder.links(word).map(|l| link + l.start()..link + l.end()).find(|l| (l.start + 1..l.end).contains(&end)).map_or(end, |l| l.end)
 }
 
 /// Markup of one line of `text` with `query` in bold, from a little before it
@@ -86,16 +143,16 @@ pub fn one_line(text: &str) -> String {
 pub fn found_in(text: &str, query: &str) -> String {
     const BEFORE: usize = 16;
     let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
-    let line: Vec<char> = one_line(text).chars().collect();
+    let line: Vec<char> = joined(text).chars().collect();
     let folded: Vec<char> = line.iter().copied().map(fold).collect();
     let query: Vec<char> = one_line(query).chars().map(fold).collect();
     let escaped = |part: &[char]| glib::markup_escape_text(&part.iter().collect::<String>()).to_string();
-    let Some(at) = folded.windows(query.len().max(1)).position(|w| w == query) else { return escaped(&line) };
+    let Some(at) = folded.windows(query.len().max(1)).position(|w| w == query) else { return escaped(&line[..line.len().min(LINE)]) };
     let end = at + query.len();
     // At a word's beginning, if there is one that near.
     let from = if at > 2 * BEFORE { (at - BEFORE..at).find(|i| line[i - 1] == ' ').unwrap_or(at - BEFORE) } else { 0 };
     let dots = if from > 0 { "…" } else { "" };
-    format!("{dots}{}<b>{}</b>{}", escaped(&line[from..at]), escaped(&line[at..end]), escaped(&line[end..]))
+    format!("{dots}{}<b>{}</b>{}", escaped(&line[from..at]), escaped(&line[at..end]), escaped(&line[end..line.len().min(end + LINE)]))
 }
 
 pub fn format_time(ts: i64) -> String {
@@ -366,11 +423,25 @@ pub fn fixed_size(child: &impl IsA<gtk::Widget>, width: i32, height: i32) -> gtk
 
 #[cfg(test)]
 mod tests {
-    use super::{found_in, message_markup, mute_choices};
+    use super::{cut, found_in, has_endless_word, message_markup, mute_choices, one_line};
     use serpents_core::{StyledRange, TextStyle};
 
     fn linkify(text: &str) -> String {
         message_markup(text, &[], false)
+    }
+
+    #[test]
+    fn very_long_texts() {
+        let joke = "=".repeat(45_000);
+        assert!(has_endless_word(&format!("so {joke}")) && !has_endless_word(&"word ".repeat(9_000)));
+        assert_eq!((one_line(&joke).chars().count(), one_line("a\n b").as_str()), (501, "a b"));
+        assert_eq!(found_in(&format!("{joke} needle {joke}"), "needle").matches('=').count(), 16 - 1 + 500 - 1);
+        assert_eq!((cut("short", 10), cut(&joke, 3_000)), (5, 3_000));
+        // At a space; never in the middle of a letter, or of a link.
+        assert_eq!(cut("some words and more of them", 21), 20);
+        assert_eq!(cut(&"é".repeat(30), 20), 40);
+        let link = format!("https://example.org/{}", "a".repeat(100));
+        assert_eq!(cut(&format!("{link} end"), 50), link.len());
     }
 
     #[test]

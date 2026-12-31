@@ -1570,6 +1570,50 @@ async fn walk(all: bool) {
 
 /// A call with everything on, and the app is closed: `tools/walk.sh` sees whether it ends
 /// as it should.
+/// Up through a chat with endless lines in it, to its beginning.
+async fn endless(w: &adw::ApplicationWindow, touchpad: &crate::fling::Touchpad) {
+    use crate::fling::Watch;
+    open("person:hugo", "Happy birthday").await;
+    pause(1_500).await;
+    let list = all_of::<gtk::ListView>(w).into_iter().find(|l| l.has_css_class("message-list")).expect("the messages");
+    let more = || all_of_hidden::<gtk::Button>(&list).into_iter().find(|b| b.label().is_some_and(|l| l == "Read more"));
+    let watch = Watch::new(&list);
+    let (mut seen, mut flings) = (false, 0);
+    while flings < 25 && label(&list, "Before 239").is_none() {
+        touchpad.fling(-60.0, 14).await;
+        pause(900).await;
+        seen |= more().is_some();
+        flings += 1;
+    }
+    let slowest = |watch: &Watch| watch.frames.borrow().windows(2).map(|f| (f[1].at - f[0].at) / 1000).max().unwrap_or(0);
+    let gap = slowest(&watch);
+    check(&format!("past endless lines to the first message in {flings} flings, {gap} ms at the slowest"), seen && flings < 25 && gap < 700);
+    drop(watch);
+    // And back to them; all of one is read.
+    let adj = list.vadjustment().expect("it scrolls");
+    let in_view = || more().and_then(|b| b.compute_bounds(&list)).is_some_and(|b| (50.0..list.height() as f32 - 50.0).contains(&b.y()));
+    for _ in 0..80 {
+        if in_view() {
+            break;
+        }
+        adj.set_value(adj.value() + 250.0);
+        pause(120).await;
+    }
+    let long = || all_of_hidden::<gtk::Label>(&list).into_iter().filter(|l| l.text().starts_with("8==")).map(|l| l.text().len()).max().unwrap_or(0);
+    check("their beginning", long() == 3_000);
+    picture("endless line").await;
+    let watch = Watch::new(&list);
+    let mut lengths = Vec::new();
+    for _ in 0..8 {
+        let Some(b) = more() else { break };
+        b.emit_clicked();
+        pause(900).await;
+        lengths.push(long());
+    }
+    let gap = slowest(&watch);
+    check(&format!("more of them: {lengths:?}, {gap} ms at the slowest"), lengths.iter().any(|l| *l >= 20_002) && gap < 3_000);
+}
+
 async fn fling() {
     use crate::fling::{Touchpad, Watch, report};
     pause(500).await;
@@ -1642,6 +1686,7 @@ async fn fling() {
             }
         }
     }
+    endless(&w, &touchpad).await;
 }
 
 async fn end_in_a_call() {

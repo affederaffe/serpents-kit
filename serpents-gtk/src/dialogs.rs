@@ -1525,7 +1525,6 @@ async fn write_status(ui: &Rc<Ui>) -> Option<(String, u32)> {
     dialog.set_response_enabled("ok", false);
 
     let text = gtk::TextView::builder()
-        .wrap_mode(gtk::WrapMode::WordChar)
         .justification(gtk::Justification::Center)
         .accepts_tab(false)
         .top_margin(16)

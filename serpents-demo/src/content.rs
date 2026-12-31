@@ -304,6 +304,14 @@ fn others(s: &mut Seed) -> Result<()> {
     s.store.set_chat_flag(h, ChatFlag::Archived, 1)?;
     wide(s, h)?;
 
+    // Far up in it, two lines of thousands of signs that the font joins.
+    for (n, signs) in [(120, 20_000), (121, 45_000)] {
+        s.say(h, ME, 90 * DAY + n * MINUTE, &format!("8{}D", "=".repeat(signs)))?;
+    }
+    for n in (0..240).filter(|n| !(120..122).contains(n)) {
+        s.say(h, if n % 3 == 0 { ME } else { h }, 90 * DAY + n * MINUTE, &format!("Before {n}"))?;
+    }
+
     // Notes to oneself, and a long chat to scroll in.
     s.chat(ME, None)?;
     s.say(ME, ME, 7 * DAY, "Library card: ask for a new one")?;

@@ -423,6 +423,7 @@ impl Viewer {
         self.next.set_visible(self.index.get() + 1 < self.items.len());
         self.external.set_visible(m.content.is_media());
         let caption = caption_of(m);
+        util::wrap_words(&self.caption, caption);
         self.caption.set_label(caption);
         self.caption.set_visible(!caption.is_empty());
         self.text.set_label(written);

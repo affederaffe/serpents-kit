@@ -725,6 +725,7 @@ impl Viewer {
             },
             Photo::Profile { .. } => "",
         };
+        util::wrap_words(&self.caption, caption);
         self.caption.set_label(caption);
         self.caption.set_visible(!caption.is_empty());
         self.prev.set_visible(self.index.get() > 0);
