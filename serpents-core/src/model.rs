@@ -51,14 +51,16 @@ impl ChatKind {
     }
 }
 
-/// Someone in the phone's address book.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Someone in the phone's address book, or known otherwise ([`Self::chosen`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SavedContact {
     /// The address their chat has (or would have).
     pub jid: String,
     pub name: String,
-    /// Formatted; empty if not known.
+    /// Formatted; empty if not known, or if it is the `name`.
     pub number: String,
+    /// Of someone who is not in the address book: the name they gave themselves.
+    pub chosen: String,
 }
 
 impl SavedContact {
@@ -67,10 +69,18 @@ impl SavedContact {
     pub fn matches(&self, query: &str) -> bool {
         let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
         let is_number = query.chars().all(|c| c.is_ascii_digit() || " +-/()".contains(c));
-        let (number, wanted) = (digits(&self.number), digits(query));
+        // Without a saved name, the number is the name.
+        let (number, wanted) = (digits(if self.number.is_empty() { &self.name } else { &self.number }), digits(query));
         let found = |d: &str| d.len() >= 3 && number.contains(d);
         // As it is, or with a leading 0 that stands for the country code.
-        self.name.to_lowercase().contains(query) || (is_number && (found(&wanted) || found(wanted.trim_start_matches('0'))))
+        self.name.to_lowercase().contains(query) || self.is_called(query) || (is_number && (found(&wanted) || found(wanted.trim_start_matches('0'))))
+    }
+}
+
+impl SavedContact {
+    /// Whether `query` (lower case) is in the name they gave themselves.
+    pub fn is_called(&self, query: &str) -> bool {
+        self.chosen.to_lowercase().contains(query)
     }
 }
 
@@ -179,8 +189,6 @@ impl MessageStatus {
 pub enum Content {
     Text {
         text: String,
-        link_title: Option<String>,
-        link_description: Option<String>,
     },
     Image {
         caption: Option<String>,
@@ -319,9 +327,7 @@ impl Content {
         }
         match self {
             c if c.is_view_once() => Vec::new(),
-            Content::Text { text, link_title, link_description } => {
-                some(&[Some(text), link_title.as_deref(), link_description.as_deref()])
-            }
+            Content::Text { text } => some(&[Some(text)]),
             Content::Image { caption, .. } | Content::Video { caption, .. } => some(&[caption.as_deref()]),
             Content::Document { file_name, caption, .. } => some(&[caption.as_deref(), Some(file_name)]),
             Content::Contact { display_name, .. } => vec![display_name],
@@ -997,4 +1003,32 @@ pub struct CallInfo {
     pub peer_name: String,
     pub video: bool,
     pub group: bool,
+}
+
+/// What one can look for among all that was sent in a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shared {
+    /// Photos and videos.
+    Media,
+    /// Voice messages, too.
+    Audio,
+    Links,
+    Files,
+}
+
+/// What others see of the account.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnProfile {
+    pub name: String,
+    /// Empty if it is part of `name` (see `Profile::has_family_name`).
+    pub family_name: String,
+    pub about: String,
+}
+
+/// A name by which one can be found without a phone number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnUsername {
+    pub name: String,
+    /// Leads to a chat with the user: to share, also as a QR code. `None`: there is none yet.
+    pub link: Option<String>,
 }

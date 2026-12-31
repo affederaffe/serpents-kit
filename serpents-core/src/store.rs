@@ -564,6 +564,11 @@ impl Store {
         let mut changed = false;
         for (jid, stored) in previews {
             let Summary::Info { info, mut names } = Summary::from_stored(&stored) else { continue };
+            if info.kind.is_quiet() {
+                self.refresh_preview(&jid)?;
+                changed = true;
+                continue;
+            }
             for who in info.people().filter(|j| service().is_address(j)) {
                 let us = names.get(who).is_some_and(|(_, us)| *us);
                 names.insert(who.clone(), (self.display_name(who), us));
@@ -661,7 +666,7 @@ impl Store {
             let jid = lids.get(bare.as_str()).map_or(bare.clone(), |l| l.to_string());
             let pn = if service().is_main(&jid) { numbers.get(jid.as_str()).copied() } else { Some(jid.as_str()) };
             let number = pn.and_then(|p| service().phone_number(p)).map(format_phone).unwrap_or_default();
-            people.entry(jid.clone()).or_insert(SavedContact { jid, name, number });
+            people.entry(jid.clone()).or_insert(SavedContact { jid, name, number, ..Default::default() });
         }
         let mut people: Vec<_> = people.into_values().collect();
         people.sort_by_cached_key(|c| c.name.to_lowercase());
@@ -762,6 +767,9 @@ impl Store {
 
     /// Makes `m` the chat's latest message, if it is.
     pub fn bump_chat_with(&self, m: &ChatMessage, unread_delta: i64) -> Result<()> {
+        if matches!(&m.content, Content::Info(i) if i.kind.is_quiet()) {
+            return Ok(());
+        }
         // Who wrote it matters in groups only; nobody wrote a system message.
         let sender = match &m.content {
             _ if service().kind(&m.key.chat) != ChatKind::Group => None,
@@ -1413,14 +1421,29 @@ impl Store {
     /// The chat's preview becomes that of its newest message, after others were
     /// deleted.
     pub fn refresh_preview(&self, chat: &str) -> Result<()> {
-        match self.messages(chat, 1, None)?.pop() {
-            Some(m) => self.bump_chat_with(&ChatMessage { timestamp: i64::MAX, ..m }, 0)?,
-            None => return self.clear_preview(chat),
-        }
-        let last: Option<i64> =
-            messages::table.filter(messages::chat.eq(chat)).select(diesel::dsl::max(messages::ts)).first(&mut *self.rdb())?;
-        diesel::update(chats::table.find(chat)).set(chats::last_ts.eq(last.unwrap_or_default())).execute(&mut *self.db())?;
+        let Some(m) = self.newest_that_counts(chat)? else {
+            self.clear_preview(chat)?;
+            // Only quiet lines in it.
+            if !self.messages(chat, 1, None)?.is_empty() {
+                diesel::update(chats::table.find(chat)).set(chats::last_ts.eq(0)).execute(&mut *self.db())?;
+            }
+            return Ok(());
+        };
+        let last = m.timestamp;
+        self.bump_chat_with(&ChatMessage { timestamp: i64::MAX, ..m }, 0)?;
+        diesel::update(chats::table.find(chat)).set(chats::last_ts.eq(last)).execute(&mut *self.db())?;
         Ok(())
+    }
+
+    /// The chat's newest message for the chat list: not one of [`InfoKind::QUIET`].
+    fn newest_that_counts(&self, chat: &str) -> Result<Option<ChatMessage>> {
+        let mut query = messages::table.filter(messages::chat.eq(chat)).select(MessageRow::as_select()).into_boxed();
+        for kind in crate::info::InfoKind::QUIET {
+            let kind = serde_json::to_string(&kind).unwrap_or_default();
+            query = query.filter(messages::body.not_like(format!("{{\"content\":{{\"Info\":{{\"kind\":{kind}%")));
+        }
+        let row = query.order((messages::ts.desc(), rowid().desc())).first(&mut *self.rdb()).optional()?;
+        Ok(row.map(|m: MessageRow| self.decorate(m.into())))
     }
 
     fn clear_preview(&self, chat: &str) -> Result<()> {
@@ -1503,13 +1526,7 @@ impl Store {
     /// A message was edited or deleted: the chat's preview follows if it is
     /// the one shown there. Returns whether it was.
     pub fn preview_edited(&self, chat: &str, id: &str) -> Result<bool> {
-        let newest: Option<String> = messages::table
-            .filter(messages::chat.eq(chat))
-            .order((messages::ts.desc(), rowid().desc()))
-            .select(messages::id)
-            .first(&mut *self.rdb())
-            .optional()?;
-        if newest.as_deref() != Some(id) {
+        if self.newest_that_counts(chat)?.is_none_or(|m| m.key.id != id) {
             return Ok(false);
         }
         let Some(m) = self.message(chat, id)? else { return Ok(false) };
@@ -1624,18 +1641,23 @@ impl Store {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    /// Photos and videos of `chat` (not view-once, not revoked), newest first,
-    /// at most `limit`; with the total count.
-    pub fn media(&self, chat: &str, limit: u32) -> Result<(Vec<ChatMessage>, u32)> {
-        let media = messages::table
+    /// What was sent in `chat` (not view-once, not revoked), newest first: at most `limit`
+    /// messages after the first `skip`, and how many there are.
+    pub fn shared(&self, chat: &str, what: Shared, skip: u32, limit: u32) -> Result<(Vec<ChatMessage>, u32)> {
+        let kinds = match what {
+            Shared::Media => messages::body.like(IMAGE).or(messages::body.like(VIDEO)),
+            Shared::Audio => messages::body.like(AUDIO).or(messages::body.like(AUDIO)),
+            Shared::Files => messages::body.like(DOCUMENT).or(messages::body.like(DOCUMENT)),
+            Shared::Links => messages::body.like("%\"Text\":{%://%").or(messages::body.like("%\"Text\":{%www.%")),
+        };
+        let sent = messages::table
             .filter(messages::chat.eq(chat))
             .filter(messages::revoked.eq(false))
-            .filter(messages::body.like(IMAGE).or(messages::body.like(VIDEO)))
+            .filter(kinds)
             .filter(messages::body.not_like(VIEW_ONCE));
         let db = &mut *self.rdb();
-        let total: i64 = media.count().get_result(db)?;
-        let rows =
-            media.order(messages::ts.desc()).limit(limit.into()).select(MessageRow::as_select()).load(db)?;
+        let total: i64 = sent.count().get_result(db)?;
+        let rows = sent.order(messages::ts.desc()).limit(limit.into()).offset(skip.into()).select(MessageRow::as_select()).load(db)?;
         Ok((rows.into_iter().map(Into::into).collect(), total as u32))
     }
 
@@ -2269,6 +2291,33 @@ impl Names {
         })
     }
 
+    /// Everybody who is not in the address book, but whose own name is known (from chats
+    /// and groups), once each and by that name.
+    pub fn strangers(&self) -> Vec<SavedContact> {
+        let has = |n: &Option<String>| n.as_deref().is_some_and(|n| !n.trim().is_empty());
+        let mut found = std::collections::BTreeMap::new();
+        for (jid, person) in self.people.iter().filter(|(_, p)| has(&p.1)) {
+            let other = self.other.get(jid);
+            let saved = [Some(person), other.and_then(|o| self.people.get(o))]
+                .into_iter()
+                .flatten()
+                .any(|p| has(&p.0) && !service().is_placeholder(p.0.as_deref().unwrap_or_default()));
+            if saved || service().kind(jid) != ChatKind::Direct {
+                continue;
+            }
+            // Under the address their chat has.
+            let main = if service().is_main(jid) { jid } else { other.unwrap_or(jid) };
+            let name = self.display_name(main);
+            let number = [Some(main), self.other.get(main)].into_iter().flatten().find_map(|j| service().phone_number(j)).map(format_phone);
+            let number = number.filter(|n| *n != name).unwrap_or_default();
+            let chosen = person.1.clone().unwrap_or_default().trim().to_string();
+            found.entry(main.clone()).or_insert(SavedContact { jid: main.clone(), name, number, chosen });
+        }
+        let mut found: Vec<_> = found.into_values().collect();
+        found.sort_by_cached_key(|c| c.chosen.to_lowercase());
+        found
+    }
+
     /// The same, if there is a name or a number to show.
     pub fn known_name(&self, jid: &str) -> Option<String> {
         let jid = bare(jid);
@@ -2579,7 +2628,7 @@ mod tests {
             key: MsgKey { chat: chat.into(), id: id.into(), from_me: false, sender: None },
             sender_name: "A".into(),
             timestamp: ts,
-            content: Content::Text { text: t.into(), link_title: None, link_description: None },
+            content: Content::Text { text: t.into() },
             styles: vec![],
             quoted: None,
             forwarded: false,
@@ -2787,6 +2836,71 @@ mod tests {
         assert_eq!(seen, [("L", vec!["L"]), ("P", vec!["P"]), ("both", vec!["L", "P"])]);
         assert!(store.messages(pn, 10, None).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quiet_lines_do_not_bring_a_chat_up() {
+        use crate::info::{Info, InfoKind};
+        let dir = std::env::temp_dir().join(format!("kit-test-quiet-{}", std::process::id()));
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        let chat = "1@s.whatsapp.net";
+        store.ensure_chat(chat, Some("Anna"), ChatKind::Direct).unwrap();
+        let line = |id: &str, ts, kind| ChatMessage { content: Content::Info(Info::new(kind)), ..text(chat, id, ts, "") };
+        let add = |m: ChatMessage| {
+            store.insert_message(&m, None).unwrap();
+            store.bump_chat_with(&m, 0).unwrap();
+        };
+        let shown = || store.chat(chat).unwrap().map(|c| (c.preview, c.last_ts)).unwrap();
+        // The first in every chat.
+        add(line("e", 5, InfoKind::Encrypted));
+        assert_eq!(shown(), (String::new(), 0));
+        add(text(chat, "a", 10, "Hello"));
+        for (n, kind) in InfoKind::QUIET.into_iter().enumerate() {
+            add(line(&format!("q{n}"), 20 + n as i64, kind));
+        }
+        assert_eq!(shown(), ("Hello".into(), 10));
+        // All of them are in the chat.
+        assert_eq!(store.messages(chat, 50, None).unwrap().len(), 9);
+        // The same when the list is worked out anew: after a history, or a deletion.
+        store.refresh_preview(chat).unwrap();
+        assert_eq!(shown(), ("Hello".into(), 10));
+        assert!(store.preview_edited(chat, "a").unwrap() && !store.preview_edited(chat, "q3").unwrap());
+        add(line("s", 40, InfoKind::Subject));
+        assert_eq!(shown().1, 40);
+        // One from before that was the last in the list.
+        let old = Summary::Info { info: Info::new(InfoKind::Picture), names: Default::default() }.to_stored();
+        store.bump_chat(chat, None, &old, 50, 0).unwrap();
+        store.delete_message(chat, "s").unwrap();
+        assert!(store.refresh_info_previews().unwrap());
+        assert_eq!(shown(), ("Hello".into(), 10));
+        store.delete_message(chat, "a").unwrap();
+        store.refresh_preview(chat).unwrap();
+        assert_eq!(shown(), (String::new(), 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_was_shared() {
+        let dir = std::env::temp_dir().join(format!("kit-test-shared-{}", std::process::id()));
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        let chat = "g@g.us";
+        store.ensure_chat(chat, Some("G"), ChatKind::Group).unwrap();
+        let add = |id: &str, ts, content| store.insert_message(&ChatMessage { content, ..text(chat, id, ts, "") }, None).unwrap();
+        let says = |t: &str| Content::Text { text: t.into() };
+        add("words", 1, says("No link in here, nor in a \"quote\": {}"));
+        add("link", 2, says("See https://example.org/a?b=c"));
+        add("www", 3, says("Or www.example.org"));
+        add("voice", 4, Content::Audio { seconds: 3, voice_note: true, mime: "audio/ogg".into(), waveform: vec![], view_once: false });
+        add("heard", 5, Content::Audio { seconds: 3, voice_note: true, mime: "audio/ogg".into(), waveform: vec![], view_once: true });
+        let ids = |what, skip, limit| {
+            let (some, all) = store.shared(chat, what, skip, limit).unwrap();
+            (some.into_iter().map(|m| m.key.id).collect::<Vec<_>>().join(" "), all)
+        };
+        assert_eq!(ids(Shared::Links, 0, 9), ("www link".into(), 2));
+        assert_eq!(ids(Shared::Links, 1, 1), ("link".into(), 2));
+        assert_eq!(ids(Shared::Audio, 0, 9), ("voice".into(), 1));
+        assert_eq!((ids(Shared::Media, 0, 9).1, ids(Shared::Files, 0, 9).1), (0, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3020,6 +3134,17 @@ mod tests {
         for not in ["adam", "01555 0000005", "zoe 0004", "49"] {
             assert!(!zoe.matches(not), "{not}");
         }
+        // Others by the name they gave themselves; with their number, if it is known.
+        store.set_alias("100000000000007@lid", "4915550000007@s.whatsapp.net").unwrap();
+        store.set_contact_name("4915550000007@s.whatsapp.net", None, Some("Jane Doe")).unwrap();
+        store.set_contact_name(lid, None, Some("Zoe herself")).unwrap();
+        let others = store.names().unwrap().strangers();
+        let listed: Vec<_> = others.iter().map(|c| (c.jid.as_str(), c.name.clone(), c.chosen.as_str())).collect();
+        assert_eq!(listed, [
+            ("100000000000007@lid", format_phone("4915550000007"), "Jane Doe"),
+            ("100000000000006@lid", "~Stranger".into(), "Stranger"),
+        ]);
+        assert!(["jane", "doe", "0155 50000007", "0007"].iter().all(|q| others[0].matches(q)) && !others[0].matches("zoe"));
         // Removed on the phone, under either address.
         store.forget_contact_name(pn).unwrap();
         assert_eq!(store.saved_name(lid), None);

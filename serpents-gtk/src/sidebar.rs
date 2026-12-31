@@ -11,6 +11,7 @@ use serpents_core::{ChatAction, ChatKind, ChatSummary};
 
 use crate::{Ui, dialogs, util};
 use crate::i18n::fl;
+use crate::icon_menu::Entry;
 use crate::sync_card::SyncCard;
 
 pub struct Sidebar {
@@ -62,6 +63,7 @@ pub struct Sidebar {
     senders: RefCell<std::collections::HashMap<String, String>>,
     /// Unsent composer text per chat.
     drafts: RefCell<std::collections::HashMap<String, String>>,
+    drafts_first: Cell<bool>,
     /// Bumped per reload / per search, so late worker results are dropped.
     reload_generation: Cell<u64>,
     search_generation: Cell<u64>,
@@ -165,18 +167,26 @@ impl Sidebar {
         util::tint(&new_button, "green");
         header.pack_start(&new_button);
 
-        let main_menu = gio::Menu::new();
+        let mut main_menu = Vec::new();
         if backend.stars().is_some() {
-            main_menu.append(Some(&fl!("starred-messages")), Some("app.starred"));
+            main_menu.push(Entry::new(fl!("starred-messages"), "starred-symbolic", "yellow", "app.starred"));
         }
         if backend.folders().is_some() {
-            main_menu.append(Some(&fl!("chat-lists")), Some("app.lists"));
+            main_menu.push(Entry::new(fl!("chat-lists"), "view-list-symbolic", "green", "app.lists"));
         }
-        main_menu.append(Some(&fl!("settings")), Some("app.preferences"));
-        main_menu.append(Some(&fl!("about-app", app = crate::app_name())), Some("app.about"));
-        main_menu.append(Some(&fl!("log-out")), Some("app.logout"));
-        main_menu.append(Some(&fl!("quit")), Some("app.quit"));
-        let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&main_menu).primary(true).build();
+        main_menu.extend([
+            Entry::new(fl!("settings"), "emblem-system-symbolic", "blue", "app.preferences"),
+            Entry::new(fl!("about-app", app = crate::app_name()), "help-about-symbolic", "teal", "app.about"),
+            Entry::new(fl!("log-out"), "system-log-out-symbolic", "orange", "app.logout"),
+            Entry::new(fl!("quit"), "application-exit-symbolic", "red", "app.quit"),
+        ]);
+        let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").primary(true).build();
+        // Its widgets are made when it is first opened.
+        menu_button.set_create_popup_func(move |b| {
+            if b.popover().is_none() {
+                b.set_popover(Some(&crate::icon_menu::popover(&main_menu)));
+            }
+        });
         header.pack_end(&menu_button);
 
         let stack = adw::ViewStack::new();
@@ -328,6 +338,7 @@ impl Sidebar {
             names: RefCell::default(),
             senders: RefCell::default(),
             drafts: RefCell::default(),
+            drafts_first: Cell::new(serpents_core::Config::default_for_user().appearance.drafts_first),
             reload_generation: Cell::new(0),
             rebuild_all: Cell::new(false),
             calls_old: Cell::new(true),
@@ -613,6 +624,7 @@ impl Sidebar {
                 *sidebar.names.borrow_mut() = names;
                 *sidebar.senders.borrow_mut() = senders;
                 *sidebar.drafts.borrow_mut() = drafts;
+                sidebar.sort(&mut sidebar.chats.borrow_mut());
                 sidebar.render_chats(&ui);
                 sidebar.render_calls(&ui);
                 sidebar.community_failed.borrow_mut().clear();
@@ -623,6 +635,8 @@ impl Sidebar {
                         empty.iter().map(|c| (c.jid.clone(), chat_name(&store2, all.as_ref(), c))).collect();
                     // Ourselves: that chat is called "Note to self".
                     let mut contacts = store2.saved_contacts().unwrap_or_default();
+                    // After those saved, who is known by the name they chose only.
+                    contacts.extend(store2.names().map(|n| n.strangers()).unwrap_or_default());
                     contacts.retain(|c| !store2.is_me(&c.jid));
                     (names, contacts)
                 });
@@ -666,7 +680,7 @@ impl Sidebar {
             }
             // The name may have changed with the update.
             self.names.borrow_mut().remove(&chat.jid);
-            chats.sort_by(ChatSummary::list_order);
+            self.sort(&mut chats);
         }
         // Nothing about another chat shows among the messages found in one.
         if self.one_chat_found() && self.search_in.borrow().as_deref() != Some(chat.jid.as_str()) {
@@ -737,9 +751,41 @@ impl Sidebar {
             }
         };
         if changed {
-            self.refresh_row(ui, chat);
+            let summary = self.chats.borrow().iter().find(|c| c.jid == chat).cloned();
+            match summary.filter(|_| self.drafts_first.get()) {
+                // It may move.
+                Some(c) => self.update_chat(ui, &c),
+                None => self.refresh_row(ui, chat),
+            }
         }
         changed
+    }
+
+    pub fn drafts_first(&self) -> bool {
+        self.drafts_first.get()
+    }
+
+    /// Whether chats with a draft come right after the pinned ones: at once, and saved.
+    pub fn set_drafts_first(&self, ui: &Rc<Ui>, on: bool) {
+        if self.drafts_first.replace(on) == on {
+            return;
+        }
+        let mut config = serpents_core::Config::default_for_user();
+        config.appearance.drafts_first = on;
+        if let Err(e) = config.save_appearance() {
+            ui.fail(fl!("could-not-save"), e);
+        }
+        self.sort(&mut self.chats.borrow_mut());
+        self.render_chats(ui);
+    }
+
+    /// The pinned chats, then those with a draft if they are to be on top, and the rest.
+    fn sort(&self, chats: &mut [ChatSummary]) {
+        chats.sort_by(ChatSummary::list_order);
+        if self.drafts_first.get() {
+            let drafts = self.drafts.borrow();
+            chats.sort_by_key(|c| (c.pinned == 0, c.pinned == 0 && !drafts.contains_key(&c.jid)));
+        }
     }
 
     /// Rebuilds one chat's row in place (same data, e.g. a draft shown or hidden).
@@ -772,6 +818,10 @@ impl Sidebar {
         let list_members: Option<Vec<String>> = filter
             .strip_prefix("list:")
             .and_then(|id| self.lists.borrow().iter().find(|l| l.id == id).map(|l| l.chats.clone()));
+        // Who calls themselves like this, but is in the list by their number.
+        let contacts = self.contacts.borrow();
+        let called: std::collections::HashSet<&str> =
+            contacts.iter().filter(|c| !query.trim().is_empty() && c.is_called(query.trim())).map(|c| c.jid.as_str()).collect();
         let mut entries = Vec::new();
         for c in self.chats.borrow().iter() {
             if matches!(c.kind, ChatKind::Community | ChatKind::Status | ChatKind::Newsletter) {
@@ -790,7 +840,7 @@ impl Sidebar {
                 continue;
             }
             let name = self.name_of(ui, c);
-            if !keep || (!query.is_empty() && !name.to_lowercase().contains(&query)) {
+            if !keep || (!query.is_empty() && !name.to_lowercase().contains(&query) && !called.contains(c.jid.as_str())) {
                 continue;
             }
             let sender = c.preview_sender.as_deref().map(|s| self.sender_of(ui, s));
@@ -805,8 +855,10 @@ impl Sidebar {
                     _ => None,
                 })
                 .collect();
-            let found = self.contacts.borrow().iter().filter(|c| !shown.contains(&c.jid) && c.matches(query.trim())).cloned().collect::<Vec<_>>();
-            entries.extend(found.into_iter().map(SideEntry::Contact));
+            let (saved, strangers): (Vec<_>, Vec<_>) =
+                contacts.iter().filter(|c| !shown.contains(&c.jid) && c.matches(query.trim())).cloned().partition(|c| c.chosen.is_empty());
+            // Not so many that the messages found are far below.
+            entries.extend(saved.into_iter().chain(strangers.into_iter().take(STRANGERS)).map(SideEntry::Contact));
         }
         entries
     }
@@ -1448,37 +1500,35 @@ fn chat_row(
 
     // Made when it is opened: a row is made far more often.
     let ui = Rc::downgrade(ui);
-    crate::util::context_menu_with(&row, false, glib::clone!(
+    crate::icon_menu::on_right_click_with(&row, false, glib::clone!(
         #[strong] c,
-        move |row| match ui.upgrade() {
-            Some(ui) => chat_menu(&ui, &c, row, &ui.sidebar.lists.borrow()),
-            None => gio::Menu::new().upcast(),
-        }
+        move |row| Rc::new(ui.upgrade().map(|ui| chat_menu(&ui, &c, row, &ui.sidebar.lists.borrow())).unwrap_or_default())
     ));
     row
 }
 
 /// The menu with a chat's actions, which `row` gets.
-fn chat_menu(ui: &Rc<Ui>, c: &ChatSummary, row: &gtk::Widget, lists: &[serpents_core::ChatList]) -> gio::MenuModel {
+fn chat_menu(ui: &Rc<Ui>, c: &ChatSummary, row: &gtk::Widget, lists: &[serpents_core::ChatList]) -> Vec<Entry> {
     let now = util::now();
-    let menu = gio::Menu::new();
-    menu.append(Some(&if c.pinned > 0 { fl!("unpin-chat") } else { fl!("pin-chat") }), Some("chat.pin"));
-    menu.append(Some(&if c.archived { fl!("unarchive-chat") } else { fl!("archive-chat") }), Some("chat.archive"));
-    util::append_mute_menu(&menu, "chat", c.is_muted(now));
-    menu.append(Some(&fl!("mark-as-unread")), Some("chat.unread"));
+    let mut menu = vec![
+        Entry::new(if c.pinned > 0 { fl!("unpin-chat") } else { fl!("pin-chat") }, "view-pin-symbolic", "orange", "chat.pin"),
+        Entry::new(if c.archived { fl!("unarchive-chat") } else { fl!("archive-chat") }, "package-x-generic-symbolic", "teal", "chat.archive"),
+        util::mute_entry("chat", c.is_muted(now)),
+        Entry::new(fl!("mark-as-unread"), "mail-unread-symbolic", "blue", "chat.unread"),
+    ];
     if ui.backend.has_favourites() {
-        menu.append(Some(&if c.favourite { fl!("remove-from-favourites") } else { fl!("add-to-favourites") }), Some("chat.favourite"));
+        menu.push(favourite_entry(c.favourite, "chat.favourite"));
     }
-    let list_menu = gio::Menu::new();
-    for (i, l) in lists.iter().enumerate() {
-        let member = l.chats.contains(&c.jid);
-        list_menu.append(Some(&format!("{}{}", if member { "✓ " } else { "" }, l.name)), Some(&format!("chat.list-{i}")));
-    }
-    list_menu.append(Some(&fl!("new-list")), Some("chat.new-list"));
     if ui.backend.folders().is_some() {
-        menu.append_submenu(Some(&fl!("add-to-list")), &list_menu);
+        let mut entries: Vec<Entry> = lists
+            .iter()
+            .enumerate()
+            .map(|(i, l)| Entry::new(l.name.clone(), if l.chats.contains(&c.jid) { "object-select-symbolic" } else { "" }, "green", &format!("chat.list-{i}")))
+            .collect();
+        entries.push(Entry::new(fl!("new-list"), "list-add-symbolic", "green", "chat.new-list"));
+        menu.push(Entry::submenu(fl!("add-to-list"), "view-list-symbolic", "green", entries));
     }
-    menu.append(Some(&fl!("delete-chat")), Some("chat.delete"));
+    menu.push(Entry::new(fl!("delete-chat"), "user-trash-symbolic", "red", "chat.delete"));
     let group = gio::SimpleActionGroup::new();
     for (i, l) in lists.iter().enumerate() {
         let a = gio::SimpleAction::new(&format!("list-{i}"), None);
@@ -1538,10 +1588,20 @@ fn chat_menu(ui: &Rc<Ui>, c: &ChatSummary, row: &gtk::Widget, lists: &[serpents_
     group.add_action(&del);
     row.insert_action_group("chat", Some(&group));
 
-    menu.upcast()
+    menu
 }
 
-/// Someone found in the address book: picture, name and number.
+/// "Add to favourites", or the opposite.
+pub fn favourite_entry(is: bool, action: &str) -> Entry {
+    let (label, icon) = if is { (fl!("remove-from-favourites"), "starred-symbolic") } else { (fl!("add-to-favourites"), "non-starred-symbolic") };
+    Entry::new(label, icon, "yellow", action)
+}
+
+/// So many people who are not saved are found at most.
+const STRANGERS: usize = 30;
+
+/// Someone found in the address book, or known by the name they chose: picture, name and
+/// number.
 fn contact_row(ui: &Rc<Ui>, c: &serpents_core::SavedContact) -> gtk::Widget {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     row.add_css_class("chat-row");
@@ -1551,8 +1611,10 @@ fn contact_row(ui: &Rc<Ui>, c: &serpents_core::SavedContact) -> gtk::Widget {
     let name = gtk::Label::builder().label(&c.name).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
     name.add_css_class("heading");
     text.append(&name);
-    if !c.number.is_empty() {
-        let number = gtk::Label::builder().label(&c.number).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
+    // Below a number, the name that was looked for.
+    let below = if c.number.is_empty() && !c.name.contains(&c.chosen) { format!("~{}", c.chosen) } else { c.number.clone() };
+    if !below.is_empty() {
+        let number = gtk::Label::builder().label(&below).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
         number.add_css_class("dim-label");
         text.append(&number);
     }

@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::{gdk, glib};
+use gtk::{gdk, gio, glib};
 
 use crate::i18n::fl;
 use crate::util;
@@ -24,6 +24,8 @@ pub enum Kind {
     /// The same, but not shown while the action is not to be had.
     IfEnabled(String),
     Submenu(Vec<Entry>),
+    /// A line between groups of entries.
+    Line,
 }
 
 impl Entry {
@@ -33,6 +35,10 @@ impl Entry {
 
     pub fn if_enabled(label: String, icon: &str, tint: &'static str, action: &str) -> Self {
         Self { kind: Kind::IfEnabled(action.into()), ..Self::new(label, icon, tint, "") }
+    }
+
+    pub fn line() -> Self {
+        Self { label: String::new(), icon: String::new(), tint: "", kind: Kind::Line }
     }
 
     pub fn submenu(label: String, icon: &str, tint: &'static str, entries: Vec<Entry>) -> Self {
@@ -46,7 +52,7 @@ pub fn popover(entries: &[Entry]) -> gtk::Popover {
     let popover = gtk::Popover::builder().accessible_role(gtk::AccessibleRole::Menu).build();
     popover.add_css_class("icon-menu");
     let pages = gtk::Stack::builder().transition_type(gtk::StackTransitionType::SlideLeftRight).vhomogeneous(false).interpolate_size(true).build();
-    pages.add_named(&page(entries, &pages, &popover), Some("main"));
+    pages.add_named(&scrolled(&page(entries, &pages, &popover)), Some("main"));
     // The pages of its submenus were there before it.
     pages.set_visible_child_name("main");
     popover.set_child(Some(&pages));
@@ -58,13 +64,32 @@ pub fn popover(entries: &[Entry]) -> gtk::Popover {
     popover
 }
 
+/// A long menu in a low window scrolls.
+fn scrolled(page: &gtk::Box) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder()
+        .child(page)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_width(true)
+        .propagate_natural_height(true)
+        .max_content_height(560)
+        .build()
+}
+
 fn page(entries: &[Entry], pages: &gtk::Stack, popover: &gtk::Popover) -> gtk::Box {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     for (i, entry) in entries.iter().enumerate() {
+        if matches!(entry.kind, Kind::Line) {
+            page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            continue;
+        }
         let row = row(&entry.label, &entry.icon, entry.tint);
         match &entry.kind {
+            Kind::Line => {}
             Kind::Action(action) | Kind::IfEnabled(action) => {
                 row.set_action_name(Some(action));
+                if let (Some(line), Some(keys)) = (row.child().and_downcast::<gtk::Box>(), keys(action)) {
+                    line.append(&keys);
+                }
                 if matches!(entry.kind, Kind::IfEnabled(_)) {
                     row.bind_property("sensitive", &row, "visible").sync_create().build();
                 }
@@ -84,7 +109,7 @@ fn page(entries: &[Entry], pages: &gtk::Stack, popover: &gtk::Popover) -> gtk::B
                     move |_| pages.set_visible_child_name("main")
                 ));
                 inner.prepend(&back);
-                pages.add_named(&inner, Some(&name));
+                pages.add_named(&scrolled(&inner), Some(&name));
                 if let Some(line) = row.child().and_downcast::<gtk::Box>() {
                     line.append(&gtk::Image::from_icon_name("go-next-symbolic"));
                 }
@@ -97,6 +122,15 @@ fn page(entries: &[Entry], pages: &gtk::Stack, popover: &gtk::Popover) -> gtk::B
         page.append(&row);
     }
     page
+}
+
+/// The keys for an action of the app, as menus show them.
+fn keys(action: &str) -> Option<gtk::Label> {
+    let app = gio::Application::default().and_downcast::<gtk::Application>()?;
+    let (key, held) = gtk::accelerator_parse(app.accels_for_action(action).first()?.as_str())?;
+    let label = gtk::Label::new(Some(&gtk::accelerator_get_label(key, held)));
+    label.add_css_class("dim-label");
+    Some(label)
 }
 
 fn row(label: &str, icon: &str, tint: &str) -> gtk::Button {
@@ -116,10 +150,17 @@ fn row(label: &str, icon: &str, tint: &str) -> gtk::Button {
 
 /// Opens the menu where `anchor` is clicked with the right button, or pressed for long.
 pub fn on_right_click(anchor: &impl IsA<gtk::Widget>, entries: Rc<Vec<Entry>>) {
+    on_right_click_with(anchor, true, move |_| entries.clone());
+}
+
+/// The same with a menu that is made only when it is opened, by `build`, which also gives
+/// the widget the menu's actions: for the many rows of a list.
+pub fn on_right_click_with(anchor: &impl IsA<gtk::Widget>, long_press: bool, build: impl Fn(&gtk::Widget) -> Rc<Vec<Entry>> + 'static) {
+    let build = Rc::new(build);
     let open = glib::clone!(
         #[weak(rename_to = anchor)] anchor.as_ref(),
         move |x: f64, y: f64| {
-            let popover = popover(&entries);
+            let popover = popover(&build(&anchor));
             popover.set_has_arrow(false);
             popover.set_parent(&anchor);
             popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
@@ -139,7 +180,9 @@ pub fn on_right_click(anchor: &impl IsA<gtk::Widget>, entries: Rc<Vec<Entry>>) {
         move |_, _, x, y| open(x, y)
     ));
     anchor.add_controller(click);
-    let long = gtk::GestureLongPress::new();
-    long.connect_pressed(move |_, x, y| open(x, y));
-    anchor.add_controller(long);
+    if long_press {
+        let long = gtk::GestureLongPress::new();
+        long.connect_pressed(move |_, x, y| open(x, y));
+        anchor.add_controller(long);
+    }
 }

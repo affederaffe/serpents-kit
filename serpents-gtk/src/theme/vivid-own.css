@@ -10,7 +10,7 @@
   --accent-fg-color: color(from var(--own-message-text) var(--readable));
   --dim-opacity: 80%;
 }
-.bubble.outgoing:not(.sticker) label.quote-sender,
+.bubble.outgoing:not(.sticker) words.quote-sender,
 .bubble.outgoing:not(.sticker) .ticks.failed {
   color: var(--own-message-text);
 }

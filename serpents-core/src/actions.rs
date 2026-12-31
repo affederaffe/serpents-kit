@@ -10,7 +10,6 @@ pub enum ChatAction {
     MarkUnread,
     Lock(bool),
     Favourite(bool),
-    Clear,
     Delete,
     Block(bool),
 }

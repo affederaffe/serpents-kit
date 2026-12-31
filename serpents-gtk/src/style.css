@@ -326,15 +326,6 @@ listview.message-list {
   color: var(--error-color);
 }
 
-/* The media viewer over an open dialog: a window-sized dialog of its own. */
-dialog.lightbox-dialog > .dialog-host > sheet,
-dialog.lightbox-dialog sheet,
-dialog.lightbox-dialog floating-sheet {
-  background: none;
-  border-radius: 0;
-  box-shadow: none;
-}
-
 /* Stickers: no bubble behind them; the panel's grid. */
 .bubble.sticker,
 .bubble.sticker.outgoing {
@@ -453,7 +444,7 @@ button.video-download:hover {
 .view-once-icon.unopened {
   color: var(--accent-color);
 }
-label.view-once-opened {
+words.view-once-opened {
   font-style: italic;
 }
 
@@ -467,7 +458,7 @@ label.member-count {
 }
 
 /* System messages ("Anna added Ben"): a small pill between the messages. */
-label.system-message {
+words.system-message {
   padding: 4px 12px;
   border-radius: 8px;
   font-size: 0.9em;
@@ -519,7 +510,7 @@ button.call-mute:checked image {
 }
 
 /* A voice note's transcript, under its player. */
-label.transcript {
+words.transcript {
   padding: 0 4px;
 }
 
@@ -614,7 +605,7 @@ window.spacious {
   margin-left: var(--message-side-space);
   margin-right: var(--message-side-space);
 }
-label.system-message {
+words.system-message {
   margin-top: calc(var(--message-space) + 1px);
   margin-bottom: calc(var(--message-space) + 1px);
 }
@@ -775,4 +766,9 @@ popover.icon-menu button:not(.heading) {
 .pin-bar button:not(.circular) {
   padding: 4px 8px;
   font-weight: normal;
+}
+
+/* The labels in messages (`util::words`), as libadwaita has all labels. */
+words {
+  caret-color: currentColor;
 }

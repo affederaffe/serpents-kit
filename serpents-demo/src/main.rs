@@ -10,6 +10,7 @@
 
 mod backend;
 mod content;
+mod fling;
 mod pictures;
 mod service;
 mod walk;
@@ -51,6 +52,7 @@ fn main() -> glib::ExitCode {
             if asked_for("--walk") {
                 walk::start(match () {
                     () if asked_for("--end") => walk::Walk::End,
+                    () if asked_for("--fling") => walk::Walk::Fling,
                     () if asked_for("--link") => walk::Walk::Link,
                     () if asked_for("--plain") => walk::Walk::Plain,
                     () => walk::Walk::All,

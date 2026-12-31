@@ -81,8 +81,6 @@ pub fn open(ui: &Rc<Ui>, jid: &str) {
                 async move {
                     match ui.backend.send_text(&jid, &text, None).await {
                         Ok(_) => {
-                            // Who answers has read it.
-                            let _ = ui.backend.mark_read(&jid).await;
                             if let Some(w) = window.upgrade() {
                                 w.close();
                             }

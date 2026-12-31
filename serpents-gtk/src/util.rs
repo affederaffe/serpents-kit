@@ -2,6 +2,14 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use serpents_core::{StyledRange, TextStyle};
 use crate::i18n::fl;
+use crate::icon_menu::Entry;
+
+/// A label in a message. For style sheets it is called `words`: libadwaita has rules by
+/// which a `label` depends on the place of the row around it, so with each message that
+/// comes in, GTK would go through all style rules again for all texts in the list.
+pub fn words(text: Option<&str>) -> gtk::Label {
+    gtk::Label::builder().css_name("words").label(text.unwrap_or_default()).build()
+}
 
 /// Opens `menu` at the pointer on right-click or long-press of `anchor`.
 ///
@@ -9,20 +17,10 @@ use crate::i18n::fl;
 /// rows never finalize with a popover still attached and no reference cycle
 /// (row → gesture → popover → row) keeps discarded rows alive.
 pub fn context_menu(anchor: &impl IsA<gtk::Widget>, menu: &gio::MenuModel, long_press: bool) {
-    context_menu_with(anchor, long_press, glib::clone!(
-        #[strong] menu,
-        move |_| menu.clone()
-    ));
-}
-
-/// The same with a menu that is made only when it is opened, by `build`, which
-/// also gives the widget the menu's actions: for the many rows of a list.
-pub fn context_menu_with(anchor: &impl IsA<gtk::Widget>, long_press: bool, build: impl Fn(&gtk::Widget) -> gio::MenuModel + 'static) {
-    let build = std::rc::Rc::new(build);
     let open = glib::clone!(
         #[weak(rename_to = anchor)] anchor.as_ref(),
+        #[strong] menu,
         move |x: f64, y: f64| {
-            let menu = build(&anchor);
             let popover = gtk::PopoverMenu::from_model(Some(&menu));
             popover.set_has_arrow(false);
             popover.set_parent(&anchor);
@@ -140,17 +138,13 @@ pub fn mute_choices(now: i64) -> [(&'static str, String, i64); 5] {
 }
 
 /// The Mute submenu of a chat's menus (`prefix`: the action group), or for a
-/// muted chat "Unmute" alone, added to `menu`.
-pub fn append_mute_menu(menu: &gtk::gio::Menu, prefix: &str, muted: bool) {
+/// muted chat "Unmute" alone.
+pub fn mute_entry(prefix: &str, muted: bool) -> Entry {
     if muted {
-        menu.append(Some(&crate::i18n::fl!("unmute")), Some(&format!("{prefix}.unmute")));
-        return;
+        return Entry::new(fl!("unmute"), "audio-volume-high-symbolic", "purple", &format!("{prefix}.unmute"));
     }
-    let choices = gtk::gio::Menu::new();
-    for (action, label, _) in mute_choices(0) {
-        choices.append(Some(&label), Some(&format!("{prefix}.{action}")));
-    }
-    menu.append_submenu(Some(&crate::i18n::fl!("mute")), &choices);
+    let choices = mute_choices(0).into_iter().map(|(action, label, _)| Entry::new(label, "alarm-symbolic", "purple", &format!("{prefix}.{action}")));
+    Entry::submenu(fl!("mute"), "audio-volume-muted-symbolic", "purple", choices.collect())
 }
 
 /// Opens a local file with the default application.
@@ -304,6 +298,23 @@ fn draw_ticks(cr: &gtk::cairo::Context, color: gtk::gdk::RGBA, width: i32, heigh
     let _ = cr.stroke();
 }
 
+/// The web and e-mail addresses in a text: as they are written, and where they lead.
+pub fn links(text: &str) -> Vec<(String, String)> {
+    let mut finder = linkify::LinkFinder::new();
+    finder.url_must_have_scheme(false);
+    finder.links(text).filter_map(|l| Some((l.as_str().to_string(), target(l.kind(), l.as_str())?))).collect()
+}
+
+/// Where an address in a text leads.
+fn target(kind: &linkify::LinkKind, address: &str) -> Option<String> {
+    match kind {
+        linkify::LinkKind::Url if address.contains("://") => Some(address.to_string()),
+        linkify::LinkKind::Url => Some(format!("https://{address}")),
+        linkify::LinkKind::Email => Some(format!("mailto:{address}")),
+        _ => None,
+    }
+}
+
 /// Where a link leads that shows hidden text.
 pub const SPOILER: &str = "spoiler:";
 
@@ -318,12 +329,7 @@ pub fn message_markup(text: &str, styles: &[StyledRange], revealed: bool) -> Str
     let styles: Vec<&StyledRange> = styles.iter().filter(good).collect();
     let mut out = String::with_capacity(text.len() + 16);
     for span in finder.spans(text) {
-        let href = match span.kind() {
-            Some(linkify::LinkKind::Url) if span.as_str().contains("://") => Some(span.as_str().to_string()),
-            Some(linkify::LinkKind::Url) => Some(format!("https://{}", span.as_str())),
-            Some(linkify::LinkKind::Email) => Some(format!("mailto:{}", span.as_str())),
-            _ => None,
-        };
+        let href = span.kind().and_then(|k| target(k, span.as_str()));
         // Pieces in which every letter has the same styles.
         let mut cuts: Vec<usize> = styles.iter().flat_map(|s| [s.start, s.end]).filter(|c| (span.start() + 1..span.end()).contains(c)).collect();
         cuts.extend([span.start(), span.end()]);

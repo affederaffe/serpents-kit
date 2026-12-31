@@ -24,6 +24,10 @@ pub struct AppearanceConfig {
     pub style: Style,
     /// The chat list's width in pixels, if the user chose one.
     pub sidebar_width: Option<i32>,
+    /// Whether the window fills the screen.
+    pub maximized: bool,
+    /// Chats with something written but not sent come right after the pinned ones.
+    pub drafts_first: bool,
 }
 
 /// Light or dark.
@@ -59,8 +63,6 @@ pub struct PrivacyConfig {
     pub send_read_receipts: bool,
     /// Send typing/recording indicators.
     pub send_typing: bool,
-    /// Download the full history the phone offers on first login.
-    pub history_sync: bool,
     /// Show desktop notifications.
     pub notifications: bool,
     /// Show what messages say in them, not only that there are some.
@@ -85,7 +87,6 @@ impl Default for PrivacyConfig {
             announce_online: true,
             send_read_receipts: true,
             send_typing: true,
-            history_sync: true,
             notifications: true,
             notification_text: true,
             background: false,

@@ -73,25 +73,25 @@ viewswitcher > button:nth-child(6) image {
   color: var(--tint-red);
 }
 
-label.sender-0 {
+words.sender-0 {
   color: oklch(from var(--tint-blue) var(--name-lightness) c h);
 }
-label.sender-1 {
+words.sender-1 {
   color: oklch(from var(--tint-green) var(--name-lightness) c h);
 }
-label.sender-2 {
+words.sender-2 {
   color: oklch(from var(--tint-yellow) var(--name-lightness) c h);
 }
-label.sender-3 {
+words.sender-3 {
   color: oklch(from var(--tint-orange) var(--name-lightness) c h);
 }
-label.sender-4 {
+words.sender-4 {
   color: oklch(from var(--tint-red) var(--name-lightness) c h);
 }
-label.sender-5 {
+words.sender-5 {
   color: oklch(from var(--tint-pink) var(--name-lightness) c h);
 }
-label.sender-6 {
+words.sender-6 {
   color: oklch(from var(--tint-teal) var(--name-lightness) c h);
 }
 

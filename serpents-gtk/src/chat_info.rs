@@ -10,7 +10,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use serpents_core::backend::Supported;
-use serpents_core::{ChatKind, ChatMessage, Content, GroupAction};
+use serpents_core::{ChatKind, ChatMessage, Content, GroupAction, Shared};
 
 use crate::{Ui, dialogs, util};
 use crate::i18n::fl;
@@ -43,25 +43,22 @@ pub fn show(ui: &Rc<Ui>, jid: &str) {
                 async move { backend.groups().supported()?.group_info(&jid).await }
             ), |ui, info| {
                 let subtitle = fl!("group-subtitle", count = info.participants.len());
-                let (dialog, page) = frame(ui, &info.jid, &info.subject, &subtitle);
+                let (dialog, page, shown) = frame(ui, &info.jid, &info.subject, &subtitle, None);
                 about_group(&page, info.description.as_deref());
                 media_group(ui, &dialog, &page, &info.jid);
                 page.add(&crate::themes::background_group(ui, &info.jid));
                 dialogs::add_group_sections(ui, &page, &info);
-                present(ui, &dialog);
+                present(ui, &dialog, &shown);
             });
         }
         _ => {
             let store = ui.backend.store();
             let name = if store.is_me(jid) { fl!("note-to-self") } else { store.display_name(jid) };
             let number = store.phone_number(jid).unwrap_or_default();
-            let push = store.saved_name(jid).is_none().then(|| store.push_name(jid)).flatten();
-            let subtitle = match push {
-                Some(p) if !number.is_empty() && name == number => format!("~{p}"),
-                _ if name != number => number.clone(),
-                _ => String::new(),
-            };
-            let (dialog, page) = frame(ui, jid, &name, &subtitle);
+            let subtitle = if name != number { number.clone() } else { String::new() };
+            // Someone who is not saved: how they call themselves, below their number.
+            let chosen = store.push_name(jid).filter(|c| store.saved_name(jid).is_none() && !store.is_me(jid) && !name.contains(c.as_str()));
+            let (dialog, page, shown) = frame(ui, jid, &name, &subtitle, chosen.as_deref());
             about_contact(ui, &page, jid);
             media_group(ui, &dialog, &page, jid);
             crate::safety::group(ui, &page, jid);
@@ -71,13 +68,22 @@ pub fn show(ui: &Rc<Ui>, jid: &str) {
                 page.add(&crate::themes::background_group(ui, jid));
             }
             contact_actions(ui, &dialog, &page, jid);
-            present(ui, &dialog);
+            present(ui, &dialog, &shown);
         }
     }
 }
 
-/// The window with its header: large picture, name, a subtitle and call buttons.
-fn frame(ui: &Rc<Ui>, jid: &str, name: &str, subtitle: &str) -> (adw::Dialog, adw::PreferencesPage) {
+/// The info window that is open and on top, if there is one: what is opened from it is
+/// another page of it.
+fn open_window(ui: &Ui) -> Option<(adw::Dialog, adw::NavigationView)> {
+    let dialog = ui.window.visible_dialog()?;
+    let pages = dialog.child().and_downcast::<adw::NavigationView>().filter(|n| n.has_css_class("chat-info"))?;
+    Some((dialog, pages))
+}
+
+/// The page in its window with its header: large picture, name, a subtitle and call
+/// buttons.
+fn frame(ui: &Rc<Ui>, jid: &str, name: &str, subtitle: &str, chosen: Option<&str>) -> (adw::Dialog, adw::PreferencesPage, adw::NavigationPage) {
     let page = adw::PreferencesPage::new();
     let head = gtk::Box::new(gtk::Orientation::Vertical, 6);
     head.set_halign(gtk::Align::Center);
@@ -89,12 +95,17 @@ fn frame(ui: &Rc<Ui>, jid: &str, name: &str, subtitle: &str) -> (adw::Dialog, ad
     title.set_selectable(true);
     title.set_can_focus(false);
     head.append(&title);
+    let line = |text: &str| {
+        let line = gtk::Label::builder().label(text).wrap(true).justify(gtk::Justification::Center).selectable(true).can_focus(false).build();
+        line.add_css_class("dim-label");
+        head.append(&line);
+        line
+    };
     if !subtitle.is_empty() {
-        let sub = gtk::Label::new(Some(subtitle));
-        sub.add_css_class("dim-label");
-        sub.set_selectable(true);
-        sub.set_can_focus(false);
-        head.append(&sub);
+        line(subtitle);
+    }
+    if let Some(chosen) = chosen {
+        line(&format!("~{chosen}")).add_css_class("caption");
     }
     let calls = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     calls.set_halign(gtk::Align::Center);
@@ -109,12 +120,7 @@ fn frame(ui: &Rc<Ui>, jid: &str, name: &str, subtitle: &str) -> (adw::Dialog, ad
             #[strong] ui,
             #[to_owned] jid,
             move |_| {
-                // This window and the ones it was opened from.
-                let open = ui.window.dialogs();
-                let open: Vec<_> = (0..open.n_items()).filter_map(|i| open.item(i).and_downcast::<adw::Dialog>()).collect();
-                for d in open {
-                    d.force_close();
-                }
+                ui.close_dialogs();
                 ui.sidebar.switch_to_chats();
                 ui.chat.open(&ui, &jid);
             }
@@ -142,20 +148,28 @@ fn frame(ui: &Rc<Ui>, jid: &str, name: &str, subtitle: &str) -> (adw::Dialog, ad
     top.add(&head);
     page.add(&top);
 
-    let header = adw::HeaderBar::new();
     let view = adw::ToolbarView::new();
-    view.add_top_bar(&header);
+    view.add_top_bar(&adw::HeaderBar::new());
     view.set_content(Some(&page));
-    let dialog = adw::Dialog::builder()
-        .title(if ui.backend.store().kind_of(jid) == ChatKind::Group { fl!("group-info") } else { fl!("contact-info") })
-        .content_width(460)
-        .content_height(720)
-        .child(&view)
-        .build();
-    (dialog, page)
+    let title = if ui.backend.store().kind_of(jid) == ChatKind::Group { fl!("group-info") } else { fl!("contact-info") };
+    let shown = adw::NavigationPage::new(&view, &title);
+    let dialog = open_window(ui).map_or_else(
+        || {
+            let pages = adw::NavigationView::new();
+            pages.add_css_class("chat-info");
+            adw::Dialog::builder().title(&title).content_width(560).content_height(820).child(&pages).build()
+        },
+        |(dialog, _)| dialog,
+    );
+    (dialog, page, shown)
 }
 
-fn present(ui: &Rc<Ui>, dialog: &adw::Dialog) {
+fn present(ui: &Rc<Ui>, dialog: &adw::Dialog, page: &adw::NavigationPage) {
+    let Some(pages) = dialog.child().and_downcast::<adw::NavigationView>() else { return };
+    pages.push(page);
+    if dialog.is_mapped() {
+        return;
+    }
     dialog.present(Some(&ui.window));
     // The dialog itself takes the focus on opening, not a text field or the
     // call buttons; key presses then still reach it, so Escape closes it.
@@ -205,7 +219,8 @@ fn wrapped_label(text: &str) -> gtk::Label {
 
 // ------------------------------------------------------------------- media
 
-/// "Media": the newest photos and videos of the chat, with "See all".
+/// "Media": the newest photos and videos of the chat, with "See all" for these and
+/// everything else that was sent.
 fn media_group(ui: &Rc<Ui>, dialog: &adw::Dialog, page: &adw::PreferencesPage, jid: &str) {
     let group = adw::PreferencesGroup::builder().title(fl!("media")).visible(false).build();
     page.add(&group);
@@ -215,33 +230,43 @@ fn media_group(ui: &Rc<Ui>, dialog: &adw::Dialog, page: &adw::PreferencesPage, j
         #[strong] ui,
         #[to_owned] jid,
         async move {
-            let Ok(Ok((media, total))) = gio::spawn_blocking(glib::clone!(
+            let Ok(Ok((media, others))) = gio::spawn_blocking(glib::clone!(
                 #[strong] jid,
-                move || store.media(&jid, MEDIA_PREVIEW)
+                move || -> serpents_core::Result<_> {
+                    let media = store.shared(&jid, Shared::Media, 0, MEDIA_PREVIEW)?.0;
+                    let mut others = false;
+                    for what in [Shared::Audio, Shared::Links, Shared::Files] {
+                        others |= store.shared(&jid, what, 0, 1)?.1 > 0;
+                    }
+                    Ok((media, others))
+                }
             )).await else { return };
-            let (Some(group), Some(dialog)) = (group.upgrade(), dialog.upgrade()) else { return };
-            if total == 0 {
+            let Some(group) = group.upgrade() else { return };
+            if media.is_empty() && !others {
                 return;
             }
-            group.set_description(Some(&fl!("media-count", count = total)));
-            if total > MEDIA_PREVIEW {
-                let all = gtk::Button::with_label(&fl!("see-all"));
-                all.add_css_class("flat");
-                all.set_valign(gtk::Align::Center);
-                all.connect_clicked(glib::clone!(
-                    #[strong] ui,
-                    #[strong] jid,
-                    move |_| all_media(&ui, &jid)
-                ));
-                group.set_header_suffix(Some(&all));
+            let all = gtk::Button::with_label(&fl!("see-all"));
+            all.add_css_class("flat");
+            all.set_valign(gtk::Align::Center);
+            all.connect_clicked(glib::clone!(
+                #[weak] ui,
+                #[strong] jid,
+                move |_| {
+                    if let Some(pages) = dialog.upgrade().and_then(|d| d.child()).and_downcast::<adw::NavigationView>() {
+                        pages.push(&crate::shared_page::page(&ui, &jid));
+                    }
+                }
+            ));
+            group.set_header_suffix(Some(&all));
+            if !media.is_empty() {
+                group.add(&media_grid(&ui, &media));
             }
-            group.add(&media_grid(&ui, &dialog, &media));
             group.set_visible(true);
         }
     ));
 }
 
-fn media_grid(ui: &Rc<Ui>, dialog: &adw::Dialog, media: &[ChatMessage]) -> gtk::FlowBox {
+pub fn media_grid(ui: &Rc<Ui>, media: &[ChatMessage]) -> gtk::FlowBox {
     let grid = gtk::FlowBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .min_children_per_line(4)
@@ -249,16 +274,17 @@ fn media_grid(ui: &Rc<Ui>, dialog: &adw::Dialog, media: &[ChatMessage]) -> gtk::
         .column_spacing(6)
         .row_spacing(6)
         .homogeneous(true)
+        .valign(gtk::Align::Start)
         .build();
     grid.add_css_class("media-grid");
     for m in media {
-        grid.append(&thumbnail(ui, dialog, m));
+        grid.append(&thumbnail(ui, m));
     }
     grid
 }
 
 /// A square thumbnail; videos carry a play mark. Opens the photo viewer or plays.
-fn thumbnail(ui: &Rc<Ui>, dialog: &adw::Dialog, m: &ChatMessage) -> gtk::Widget {
+pub fn thumbnail(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
     let (bytes, video) = match &m.content {
         Content::Image { thumbnail, .. } => (thumbnail.as_slice(), false),
         Content::Video { thumbnail, .. } => (thumbnail.as_slice(), true),
@@ -292,15 +318,10 @@ fn thumbnail(ui: &Rc<Ui>, dialog: &adw::Dialog, m: &ChatMessage) -> gtk::Widget 
     }
     frame.set_cursor_from_name(Some("pointer"));
     let click = gtk::GestureClick::new();
-    let dialog = dialog.downgrade();
     click.connect_released(glib::clone!(
         #[strong] ui,
         #[strong] m,
         move |_, _, _, _| {
-            // The viewer covers the main window: close the info window first.
-            if let Some(d) = dialog.upgrade() {
-                d.close();
-            }
             if video {
                 crate::media_view::open_video(&ui, &m);
             } else {
@@ -310,36 +331,6 @@ fn thumbnail(ui: &Rc<Ui>, dialog: &adw::Dialog, m: &ChatMessage) -> gtk::Widget 
     ));
     frame.add_controller(click);
     frame.upcast()
-}
-
-/// Every photo and video of the chat, in a window of its own.
-fn all_media(ui: &Rc<Ui>, jid: &str) {
-    let store = ui.backend.shared_store();
-    glib::spawn_future_local(glib::clone!(
-        #[strong] ui,
-        #[to_owned] jid,
-        async move {
-            let Ok(Ok((media, total))) = gio::spawn_blocking(glib::clone!(
-                #[strong] jid,
-                move || store.media(&jid, 2000)
-            )).await else { return };
-            let view = adw::ToolbarView::new();
-            view.add_top_bar(&adw::HeaderBar::new());
-            let dialog = adw::Dialog::builder()
-                .title(fl!("media-title", count = total))
-                .content_width(520)
-                .content_height(640)
-                .child(&view)
-                .build();
-            let grid = media_grid(&ui, &dialog, &media);
-            grid.set_margin_start(12);
-            grid.set_margin_end(12);
-            grid.set_margin_top(12);
-            grid.set_margin_bottom(12);
-            view.set_content(Some(&gtk::ScrolledWindow::builder().child(&grid).hscrollbar_policy(gtk::PolicyType::Never).build()));
-            dialog.present(Some(&ui.window));
-        }
-    ));
 }
 
 // ----------------------------------------------------------------- contact
@@ -554,11 +545,13 @@ fn contact_actions(ui: &Rc<Ui>, dialog: &adw::Dialog, page: &adw::PreferencesPag
                     {
                         return;
                     }
+                    let who = jid.clone();
                     ui.spawn(glib::clone!(
                         #[strong(rename_to = backend)] ui.backend,
                         async move { backend.set_blocked(&jid, !unblock).await }
                     ), move |ui, _| {
                         blocked.set(!unblock);
+                        ui.chat.set_blocked(ui, &who, !unblock);
                         row.set_title(&if unblock { fl!("block") } else { fl!("unblock") });
                         ui.toast(if unblock { fl!("unblocked") } else { fl!("blocked") });
                     });

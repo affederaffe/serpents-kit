@@ -52,6 +52,9 @@ pub fn fill(store: &Store, now: i64, requests: bool) -> Result<()> {
     store.set_alias("person:ivy", "tel:4915550000009")?;
     store.set_contact_name("person:ivy", None, Some("Ivy"))?;
     store.set_contact_name(STRANGER, None, Some("Jo"))?;
+    // From a group, never written to.
+    store.set_alias("person:kim", "tel:4915550000010")?;
+    store.set_contact_name("person:kim", None, Some("Kim Sandoval"))?;
 
     let mut s = Seed { store, now, count: 0 };
     hiking(&mut s)?;
@@ -110,7 +113,7 @@ impl Seed<'_> {
 }
 
 pub fn text(words: &str) -> Content {
-    Content::Text { text: words.into(), link_title: None, link_description: None }
+    Content::Text { text: words.into() }
 }
 
 /// A new message, not stored yet.
@@ -212,7 +215,7 @@ fn wide(s: &mut Seed, chat: &str) -> Result<()> {
     let event = Content::Event { name: long.clone(), description: Some(long.clone()), start_ts: s.now, end_ts: Some(s.now + 3_600), location: Some(long.clone()), call_link: None, cancelled: false };
     let contents = [
         text(&long),
-        Content::Text { text: format!("https://example.org/{long}"), link_title: Some(long.clone()), link_description: Some(long.clone()) },
+        Content::Text { text: format!("https://example.org/{long}") },
         Content::Document { file_name: file, mime: "application/pdf".into(), size: 1_234_567, caption: Some(long.clone()), pages: 12 },
         photo(1200, 800, 6, Some(&long)),
         Content::Contact { display_name: long.clone(), vcard: "TEL:4915550000008".into() },
@@ -306,10 +309,10 @@ fn others(s: &mut Seed) -> Result<()> {
     s.say(ME, ME, 7 * DAY, "Library card: ask for a new one")?;
     let g = "person:grace";
     s.chat(g, None)?;
-    for n in 0..160 {
+    for n in 0..600 {
         let who = if n % 3 == 0 { ME } else { g };
         let words = if n % 7 == 0 { "And something longer now and then, so that the lines have to wrap and the bubbles are not all of one height. That matters for scrolling." } else { "Counting" };
-        s.say(g, who, 20 * DAY - n * 17 * MINUTE, &format!("{words} {}", n + 1))?;
+        s.say(g, who, 20 * DAY - n * 40 * MINUTE, &format!("{words} {}", n + 1))?;
     }
     Ok(())
 }

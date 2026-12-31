@@ -6,12 +6,13 @@ mod avatars;
 mod backdrop;
 mod call_stage;
 mod chat_info;
+mod coast;
 mod composer;
 mod density;
 mod drop;
 mod edit_bubble;
+mod field_row;
 mod floating;
-mod hfw_bin;
 mod i18n;
 mod chat_view;
 mod icon_menu;
@@ -20,6 +21,7 @@ mod lightbox;
 mod logger;
 mod look;
 mod loose;
+mod message_line;
 mod notify;
 mod media_view;
 mod panes;
@@ -30,8 +32,10 @@ mod prefs;
 mod qr_code;
 mod recorder;
 mod reply;
+mod row;
 mod safety;
 mod selection;
+mod shared_page;
 mod sidebar;
 mod slide;
 mod status_view;
@@ -43,6 +47,7 @@ mod timed_text;
 #[cfg(feature = "transcription")]
 mod transcribe;
 mod tray;
+mod username_row;
 mod util;
 mod video;
 
@@ -236,6 +241,19 @@ impl Ui {
                 self.handle(Event::MessageChanged(m));
             }
         }
+    }
+
+    /// Closes all that lies above the chats.
+    pub fn close_dialogs(&self) {
+        for d in self.dialogs() {
+            d.force_close();
+        }
+    }
+
+    /// The open dialogs, the lowest first.
+    pub fn dialogs(&self) -> Vec<adw::Dialog> {
+        let open = self.window.dialogs();
+        (0..open.n_items()).filter_map(|i| open.item(i).and_downcast()).collect()
     }
 
     pub fn toast(&self, text: impl AsRef<str>) {
@@ -541,7 +559,19 @@ fn build_ui(app: &adw::Application) {
         .title(app_name())
         .default_width(1100)
         .default_height(760)
+        .maximized(Config::default_for_user().appearance.maximized)
         .build();
+    window.connect_maximized_notify(|window| {
+        // Not while it goes: the next time it is as it was.
+        if !window.is_mapped() {
+            return;
+        }
+        let mut config = Config::default_for_user();
+        config.appearance.maximized = window.is_maximized();
+        if let Err(e) = config.save_appearance() {
+            log::warn!("the state of the window: {e}");
+        }
+    });
     let toasts = adw::ToastOverlay::new();
     let root = gtk::Stack::new();
     root.set_transition_type(gtk::StackTransitionType::Crossfade);

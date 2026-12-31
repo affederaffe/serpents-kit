@@ -12,7 +12,7 @@ use async_trait::async_trait;
 
 use crate::media::Attachment;
 use crate::store::Store;
-use crate::{CallControl, ChatAction, Config, Fault, GroupAction, Result, VideoEndpoints};
+use crate::{CallControl, ChatAction, Config, Fault, GroupAction, PrivacyConfig, Result, VideoEndpoints};
 use crate::model::*;
 
 /// A feature, or an error if the messenger lacks it.
@@ -119,13 +119,10 @@ pub trait Backend: Send + Sync {
     async fn refresh_from_phone(&self, _chat: &str, _message: &str) -> Result<()> {
         Ok(())
     }
+    /// The user changed what the app sends by itself: from now on, it goes by `privacy`.
+    fn privacy_changed(&self, privacy: &PrivacyConfig);
     /// Whether others can see who is online.
     fn has_presence(&self) -> bool {
-        true
-    }
-    /// Whether it is chosen here if the phone sends its history to a new device
-    /// (elsewhere, the phone asks).
-    fn chooses_history(&self) -> bool {
         true
     }
     /// Whether chats can be marked as favourites.
@@ -438,11 +435,23 @@ pub trait Locations: Send + Sync {
 /// What others see of the account.
 #[async_trait]
 pub trait Profile: Send + Sync {
-    /// Sets our profile name: sent to the server and to our other devices.
-    async fn set_push_name(&self, name: &str) -> Result<()>;
+    /// What others see of us now.
+    async fn own_profile(&self) -> Result<OwnProfile>;
+    /// Whether a name has two parts here: `family_name` is one of its own then.
+    fn has_family_name(&self) -> bool {
+        false
+    }
+    /// Sets our name: sent to the server and to our other devices.
+    async fn set_name(&self, name: &str, family_name: &str) -> Result<()>;
     async fn set_about(&self, text: &str) -> Result<()>;
+    /// Whether there is a mood beside the "about" text.
+    fn has_mood(&self) -> bool {
+        false
+    }
     /// The new-style "about" mood with an expiry (`None` = until changed).
-    async fn set_mood(&self, text: &str, emoji: Option<String>, hours: Option<u64>) -> Result<()>;
+    async fn set_mood(&self, _text: &str, _emoji: Option<String>, _hours: Option<u64>) -> Result<()> {
+        Err(Fault::NotAllowed.into())
+    }
     async fn set_profile_picture(&self, path: PathBuf) -> Result<()>;
     /// The person's "about" text, if they share it with us.
     async fn about(&self, jid: &str) -> Result<Option<String>>;
@@ -455,13 +464,39 @@ pub trait Privacy: Send + Sync {
     async fn privacy_settings(&self) -> Result<Vec<(PrivacyCategory, String)>>;
     async fn set_privacy(&self, category: PrivacyCategory, value: &str) -> Result<()>;
     async fn set_default_disappearing(&self, seconds: u32) -> Result<()>;
-    async fn set_link_previews_disabled(&self, disabled: bool) -> Result<()>;
 }
 
 /// People found by a name of their own.
 #[async_trait]
 pub trait Usernames: Send + Sync {
     async fn lookup_username(&self, username: &str) -> Result<Option<String>>;
+    /// Whether the user can have such a name, set it here, and share it.
+    fn can_have_one(&self) -> bool {
+        false
+    }
+    async fn own_username(&self) -> Result<Option<OwnUsername>> {
+        Ok(None)
+    }
+    /// Whether this can be the first part of a username, which is `name.number`.
+    fn is_name(&self, _name: &str) -> bool {
+        false
+    }
+    /// And the second part.
+    fn is_number(&self, _number: &str) -> bool {
+        false
+    }
+    /// Gets a name for the user, who has another one no longer. Without a number in
+    /// `wanted`, the service adds one.
+    async fn set_username(&self, _wanted: &str) -> Result<OwnUsername> {
+        Err(Fault::NotAllowed.into())
+    }
+    async fn remove_username(&self) -> Result<()> {
+        Err(Fault::NotAllowed.into())
+    }
+    /// Another link for the same name: the old one leads nowhere then.
+    async fn renew_username_link(&self) -> Result<OwnUsername> {
+        Err(Fault::NotAllowed.into())
+    }
 }
 
 /// What calls can do besides sound and pictures between two people.

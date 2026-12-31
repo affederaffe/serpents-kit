@@ -47,6 +47,11 @@ pub enum Fault {
     /// A linking code is shown already.
     CodeShown,
     ListName,
+    /// A profile without a name.
+    Name,
+    /// Not as usernames have to be.
+    Username,
+    UsernameTaken,
     StatusFile,
     /// A video longer than others can see.
     StatusTooLong,
@@ -117,6 +122,9 @@ impl Error {
             Fault::Changed => fl!("error-changed"),
             Fault::OnlyAdmin => fl!("error-only-admin"),
             Fault::PinsFull => fl!("error-pins-full"),
+            Fault::Name => fl!("error-name"),
+            Fault::Username => fl!("error-username"),
+            Fault::UsernameTaken => fl!("error-username-taken"),
             Fault::StickerStore => fl!("error-sticker-store", service = service),
             Fault::MediaExpired => fl!("error-media-expired", service = service),
             Fault::Recipient => fl!("error-recipient"),

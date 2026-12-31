@@ -19,12 +19,6 @@ contact-info = Contact info
 description = Description
 about = About
 media = Media
-media-count = { $count ->
-    [one] { $count } photo or video
-   *[other] { $count } photos and videos
-}
-see-all = See all
-media-title = Media ({ $count })
 groups-in-common = Groups in common
 new-group-with = New group with { $name }
 groups-in-common-count = { $count ->
@@ -120,18 +114,16 @@ default-timer-saved = Default timer saved
 blocked-contacts = Blocked contacts
 loading = Loading…
 what-app-sends = What { $app } sends
-what-app-sends-description = Only on this computer. Changes apply after restarting { $app }.
+what-app-sends-description = Only on this computer.
 show-online = Show me as online
 show-online-subtitle = Send “online” while the { $app } window is focused
 send-read-receipts = Send read receipts
 send-read-receipts-subtitle = Blue ticks when you open a chat. Your phone marks it read either way
 send-typing = Send typing indicators
 send-typing-subtitle = “typing…” and “recording audio…”
-load-history = Load message history
-load-history-subtitle = Download the history your phone offers when linking
+drafts-first = Chats with drafts on top
+drafts-first-subtitle = Right after the pinned ones, until the message is sent or deleted
 could-not-save = Your computer couldn’t save this setting.
-disable-link-previews = Disable link previews
-disable-link-previews-subtitle = Synced to your phone. { $app } itself never fetches link previews.
 profile = Profile
 your-name = Your name
 current-mood = Current mood (24 hours)
@@ -528,9 +520,6 @@ deactivate = Deactivate
 community-deactivated = Community deactivated
 delete-chat-confirm = Delete chat?
 delete-chat-body = Messages are removed from all your linked devices.
-clear-chat-confirm = Clear chat?
-clear-chat-body = All messages except starred ones are removed.
-clear = Clear
 exit-group-confirm = Exit group?
 exit-group-body = Only admins are notified when you leave.
 exit = Exit
@@ -690,7 +679,6 @@ mute-1-week = 1 week
 mute-always = Always
 unlock-chat = Unlock chat
 lock-chat = Lock chat
-clear-chat = Clear chat
 
 ## chat_view.rs
 forwarded-label = ↪ Forwarded
@@ -859,3 +847,43 @@ safety-number-body = Compare this with { $name }: read the digits to each other,
 request-accept = Accept
 request-person = { $name } wants to write to you. They won’t know that you have read this until you accept.
 request-group = You were added to “{ $name }”. Its members won’t know that you have read this until you accept.
+
+see-all = See all
+
+# Settings: the profile
+first-name = First name
+family-name = Last name
+username = Username
+username-description = Others can find you by it, without knowing your phone number.
+apply = Apply
+username-name = Name
+username-number = Number
+username-number-any = Any
+username-hint = 3 to 32 letters, digits or underscores, and a number of 2 or more digits. Leave the number empty to get any one that is free.
+username-name-rule = The name needs 3 to 32 letters, digits or underscores, and cannot begin with a digit.
+username-number-rule = The number needs 2 or more digits. It cannot be 00, and cannot begin with 0 if it is longer than 2 digits.
+username-code = Code to scan
+username-link = Link to you
+username-new-link = New link
+username-new-link-body = The link and the code you have now will not work any more.
+username-new-link-confirm = Get a new one
+username-remove = Remove username
+username-remove-body = Others cannot find you by it any more, and someone else may take it. Your link stops working.
+username-remove-confirm = Remove
+username-updated = Your username is now { $name }
+
+# All that was sent in a chat
+shared-title = Media, links and files
+shared-media = Media
+shared-audio = Audio
+shared-links = Links
+shared-files = Files
+no-shared-media = No photos or videos
+no-shared-audio = No audio
+no-shared-links = No links
+no-shared-files = No files
+show-in-chat = Show in chat
+
+# Group info: looking for a member
+search-members = Search members
+no-members-found = Nobody found

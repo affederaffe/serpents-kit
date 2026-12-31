@@ -1,6 +1,7 @@
 #!/bin/sh
 # Tries the UI with made-up chats (serpents-demo --walk), once with all optional
-# features, once without, once from the linking on, and once closing it during a call, on a screen of its own
+# features, once without, once from the linking on, once closing it during a call, and
+# once only scrolling in a long chat with a made-up touchpad, on a screen of its own
 # that nobody sees; its camera, microphone and shared screen are made up. Needs
 # mutter and dbus. With a folder as argument, pictures of it are saved there.
 set -eu
@@ -53,7 +54,20 @@ wait $third || result=1
 kill $screen
 exit $result
 X
+# The pointer has to be on its window: on a screen with nothing else.
+sed -n '1,/^unset LC_ALL/p' "$dir/inside.sh" > "$dir/alone.sh"
+cat >> "$dir/alone.sh" <<'X'
+result=0
+DEMO_DATA_DIR="$dir/fling" timeout 100 "$demo" --walk --fling > "$dir/fling.log" 2>&1 || result=1
+kill $screen
+exit $result
+X
+mkdir -m 700 "$dir/run2"
+sed "s#$dir/run<#$dir/run2<#" "$dir/bus.conf" > "$dir/bus2.conf"
+env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$dir/run2" dbus-run-session --config-file="$dir/bus2.conf" -- sh "$dir/alone.sh" "$demo" "$dir" "" &
+fling=$!
 result=0
 env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$dir/run" dbus-run-session --config-file="$dir/bus.conf" -- sh "$dir/inside.sh" "$demo" "$dir" "${1:-}" || result=1
-for run in all plain link end; do echo "== $run"; cat "$dir/$run.log"; done
+wait $fling || result=1
+for run in all plain link end fling; do echo "== $run"; cat "$dir/$run.log"; done
 exit $result

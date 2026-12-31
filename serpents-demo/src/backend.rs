@@ -39,6 +39,8 @@ struct State {
     verified: BTreeSet<String>,
     privacy: HashMap<PrivacyCategory, String>,
     follows: bool,
+    profile: OwnProfile,
+    username: Option<OwnUsername>,
     /// Calls going on, and who is called.
     calls: HashMap<String, String>,
 }
@@ -46,6 +48,9 @@ struct State {
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
+
+/// What the UI last said the app may send, for the walk.
+pub static PRIVACY: Mutex<Option<PrivacyConfig>> = Mutex::new(None);
 
 /// The way to the UI, for the walk.
 static EVENTS: std::sync::OnceLock<Sender<Event>> = std::sync::OnceLock::new();
@@ -83,7 +88,7 @@ impl Demo {
         store.set_own(ME);
         let (events, received) = async_channel::unbounded();
         let _ = EVENTS.set(events.clone());
-        let state = State { groups: groups(&store), follows: true, ..State::default() };
+        let state = State { groups: groups(&store), follows: true, profile: OwnProfile { name: "Mara".into(), family_name: "Lind".into(), about: "Outside, probably".into() }, ..State::default() };
         let inner = Arc::new(Inner { config, store, events, count: AtomicU32::new(0), state: Mutex::new(state) });
         if linked { inner.connected() } else { inner.link() }
         Ok((Self { inner, all }, received))
@@ -443,6 +448,9 @@ impl Backend for Demo {
         self.inner.emit(Event::Presence { jid: jid.into(), online, last_seen: (!online).then(|| now() - 40 * content::MINUTE) });
         Ok(())
     }
+    fn privacy_changed(&self, privacy: &PrivacyConfig) {
+        *PRIVACY.lock().unwrap() = Some(privacy.clone());
+    }
     async fn set_online(&self, _online: bool) -> Result<()> {
         Ok(())
     }
@@ -456,10 +464,6 @@ impl Backend for Demo {
             ChatAction::Lock(on) => flag(ChatFlag::Locked, on.into())?,
             ChatAction::Favourite(on) => flag(ChatFlag::Favourite, on.into())?,
             ChatAction::Block(on) => return self.set_blocked(chat, on).await,
-            ChatAction::Clear => {
-                self.inner.store.clear_chat(chat, true)?;
-                self.inner.emit(Event::ChatsReloaded);
-            }
             ChatAction::Delete => {
                 self.inner.store.delete_chat(chat)?;
                 self.inner.emit(Event::ChatRemoved(chat.into()));
@@ -928,12 +932,25 @@ impl Locations for Demo {
 
 #[async_trait]
 impl Profile for Demo {
-    async fn set_push_name(&self, name: &str) -> Result<()> {
-        self.inner.emit(Event::OwnNameChanged { name: name.into() });
+    async fn own_profile(&self) -> Result<OwnProfile> {
+        Ok(self.inner.state().profile.clone())
+    }
+    fn has_family_name(&self) -> bool {
+        true
+    }
+    async fn set_name(&self, name: &str, family_name: &str) -> Result<()> {
+        let mut state = self.inner.state();
+        state.profile = OwnProfile { name: name.into(), family_name: family_name.into(), ..state.profile.clone() };
+        drop(state);
+        self.inner.emit(Event::OwnNameChanged { name: format!("{name} {family_name}").trim().into() });
         Ok(())
     }
-    async fn set_about(&self, _text: &str) -> Result<()> {
+    async fn set_about(&self, text: &str) -> Result<()> {
+        self.inner.state().profile.about = text.into();
         Ok(())
+    }
+    fn has_mood(&self) -> bool {
+        true
     }
     async fn set_mood(&self, _text: &str, _emoji: Option<String>, _hours: Option<u64>) -> Result<()> {
         Ok(())
@@ -959,15 +976,40 @@ impl Privacy for Demo {
     async fn set_default_disappearing(&self, _seconds: u32) -> Result<()> {
         Ok(())
     }
-    async fn set_link_previews_disabled(&self, _disabled: bool) -> Result<()> {
-        Ok(())
-    }
 }
 
 #[async_trait]
 impl Usernames for Demo {
     async fn lookup_username(&self, username: &str) -> Result<Option<String>> {
         Ok((username.trim_start_matches('@') == "grace").then(|| "person:grace".into()))
+    }
+    fn can_have_one(&self) -> bool {
+        true
+    }
+    async fn own_username(&self) -> Result<Option<OwnUsername>> {
+        Ok(self.inner.state().username.clone())
+    }
+    fn is_name(&self, name: &str) -> bool {
+        name.len() >= 3 && !name.starts_with(|c: char| c.is_ascii_digit())
+    }
+    fn is_number(&self, number: &str) -> bool {
+        number.len() >= 2
+    }
+    async fn set_username(&self, wanted: &str) -> Result<OwnUsername> {
+        let name = if wanted.contains('.') { wanted.into() } else { format!("{wanted}.42") };
+        let mine = OwnUsername { name, link: Some(format!("https://example.org/#{wanted}")) };
+        self.inner.state().username = Some(mine.clone());
+        Ok(mine)
+    }
+    async fn remove_username(&self) -> Result<()> {
+        self.inner.state().username = None;
+        Ok(())
+    }
+    async fn renew_username_link(&self) -> Result<OwnUsername> {
+        let mut state = self.inner.state();
+        let mine = state.username.as_mut().ok_or(Fault::NotFound)?;
+        mine.link = Some(format!("https://example.org/#{}-again", mine.name));
+        Ok(mine.clone())
     }
 }
 

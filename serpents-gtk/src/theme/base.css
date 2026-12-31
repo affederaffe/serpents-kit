@@ -48,17 +48,7 @@
   background-color: var(--window-bg-color);
 }
 
-/* The initials of people without a picture, by libadwaita's colours in the middle, where
-   they are: these are the light ones (cyan, green, lime, yellow, gold, orange, beige). */
+/* The initials of people without a picture: libadwaita has dark ones on light colours. */
 avatar:not(.image) {
   color: white;
-}
-avatar.color2:not(.image),
-avatar.color3:not(.image),
-avatar.color4:not(.image),
-avatar.color5:not(.image),
-avatar.color6:not(.image),
-avatar.color7:not(.image),
-avatar.color12:not(.image) {
-  color: black;
 }

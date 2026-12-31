@@ -174,7 +174,7 @@ fn pickable(store: &serpents_core::store::Store) -> Vec<Pickable> {
         let jid = store.person(&jid);
         let Some(name) = names.as_ref().and_then(|n| n.known_name(&jid)).filter(|_| seen.insert(jid.clone())) else { continue };
         let number = store.phone_number(&jid).filter(|n| *n != name).unwrap_or_default();
-        people.push(Pickable { contact: serpents_core::SavedContact { jid, name, number }, added: false });
+        people.push(Pickable { contact: serpents_core::SavedContact { jid, name, number, ..Default::default() }, added: false });
     }
     people.retain(|p| !store.is_me(&p.contact.jid));
     people.sort_by_cached_key(|p| p.contact.name.to_lowercase());
@@ -493,6 +493,10 @@ fn start_call_with(ui: &Rc<Ui>, peer: &str, video: bool) {
 }
 
 pub fn incoming_call(ui: &Rc<Ui>, info: CallInfo) {
+    // Announced again: it rings already, or we are in it.
+    if call_open(&info.call_id) || RINGING.with_borrow(|r| r.contains_key(&info.call_id)) {
+        return;
+    }
     let who = match &info.group_jid {
         Some(g) => format!("{} · {}", crate::sidebar::name_of_jid(ui, g), info.peer_name),
         None => info.peer_name.clone(),
@@ -2159,15 +2163,36 @@ pub(crate) fn add_group_sections(ui: &Rc<Ui>, page: &adw::PreferencesPage, info:
     page.add(&invite);
 
     let members = adw::PreferencesGroup::builder().title(fl!("member-count", count = info.participants.len())).build();
+    // A search among them, behind a button beside their number.
+    let find = gtk::ToggleButton::builder().icon_name("system-search-symbolic").tooltip_text(fl!("search-members")).valign(gtk::Align::Center).build();
+    find.add_css_class("flat");
+    members.set_header_suffix(Some(&find));
+    let query = gtk::SearchEntry::builder().placeholder_text(fl!("search-members")).margin_top(6).margin_bottom(6).margin_start(6).margin_end(6).build();
+    let query_row = adw::PreferencesRow::builder().child(&query).activatable(false).focusable(false).title(fl!("search-members")).visible(false).build();
+    members.add(&query_row);
+    let nobody = adw::ActionRow::builder().title(fl!("no-members-found")).sensitive(false).visible(false).build();
+    members.add(&nobody);
+    // Each with what they are found by.
+    let mut rows: Vec<(adw::ActionRow, serpents_core::SavedContact)> = Vec::new();
     let add_members = adw::ButtonRow::builder().title(fl!("add-members")).start_icon_name("list-add-symbolic").build();
     add_members.set_visible(change);
     members.add(&add_members);
     for (r, p) in participants {
         let me = r == 0;
+        let known = serpents_core::SavedContact {
+            jid: p.jid.clone(),
+            name: if me { fl!("you") } else { p.name.clone() },
+            number: store.phone_number(&p.jid).filter(|n| *n != p.name).unwrap_or_default(),
+            chosen: store.push_name(&p.jid).filter(|_| store.saved_name(&p.jid).is_none()).unwrap_or_default(),
+        };
+        // The name they gave themselves, if theirs is only a number here.
+        let chosen = Some(&known.chosen).filter(|c| !me && !c.is_empty() && !known.name.contains(c.as_str())).map(|c| format!("~{c}"));
+        let role = if p.super_admin { Some(fl!("group-owner")) } else if p.admin { Some(fl!("group-admin")) } else { None };
         let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(&if me { fl!("you") } else { p.name.clone() }).as_str())
-            .subtitle(if p.super_admin { fl!("group-owner") } else if p.admin { fl!("group-admin") } else { String::new() })
+            .title(glib::markup_escape_text(&known.name).as_str())
+            .subtitle(glib::markup_escape_text(&[role, chosen].into_iter().flatten().collect::<Vec<_>>().join(" · ")).as_str())
             .build();
+        rows.push((row.clone(), known));
         // Our own picture shows in full size: there is no contact info of ours.
         row.add_prefix(&if me {
             crate::avatars::avatar_clickable(ui, &p.jid, &p.name, 32)
@@ -2215,6 +2240,48 @@ pub(crate) fn add_group_sections(ui: &Rc<Ui>, page: &adw::PreferencesPage, info:
         members.add(&row);
     }
     page.add(&members);
+    query.connect_search_changed(glib::clone!(
+        #[weak] add_members,
+        #[weak] nobody,
+        move |query| {
+            let text = query.text().trim().to_lowercase();
+            add_members.set_visible(change && text.is_empty());
+            let mut found = false;
+            for (row, who) in &rows {
+                let shown = text.is_empty() || who.matches(&text);
+                row.set_visible(shown);
+                found |= shown;
+            }
+            nobody.set_visible(!found);
+        }
+    ));
+    find.connect_toggled(glib::clone!(
+        #[weak] query,
+        #[weak] query_row,
+        #[weak] members,
+        move |find| {
+            query_row.set_visible(find.is_active());
+            query.set_text("");
+            if !find.is_active() {
+                return;
+            }
+            query.grab_focus();
+            // The list goes up as far as it can, to have room for those found.
+            members.add_tick_callback(|members, _| {
+                let view = members.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>();
+                if let Some((view, at)) = view.and_then(|v| Some((v.clone(), members.compute_bounds(&v)?))) {
+                    let adj = view.vadjustment();
+                    adj.set_value(adj.value() + f64::from(at.y()) - 12.0);
+                }
+                glib::ControlFlow::Break
+            });
+        }
+    ));
+    // Escape ends the search, not the window.
+    query.connect_stop_search(glib::clone!(
+        #[weak] find,
+        move |_| find.set_active(false)
+    ));
     about.set_visible(change);
     page.add(&about);
 
@@ -2528,22 +2595,6 @@ pub fn confirm_delete_chat(ui: &Rc<Ui>, jid: &str) {
                     #[strong(rename_to = backend)] ui.backend,
                     async move { backend.chat_action(&jid, ChatAction::Delete).await }
                 ), |ui, _| ui.sidebar.reload(ui));
-            }
-        }
-    ));
-}
-
-pub fn confirm_clear_chat(ui: &Rc<Ui>, jid: &str) {
-    glib::spawn_future_local(glib::clone!(
-        #[strong] ui,
-        #[to_owned] jid,
-        async move {
-            if confirm(&ui, &fl!("clear-chat-confirm"), &fl!("clear-chat-body"), &fl!("clear")).await {
-                ui.spawn(glib::clone!(
-                    #[strong(rename_to = backend)] ui.backend,
-                    #[strong] jid,
-                    async move { backend.chat_action(&jid, ChatAction::Clear).await }
-                ), move |ui, _| ui.chat.open(ui, &jid));
             }
         }
     ));

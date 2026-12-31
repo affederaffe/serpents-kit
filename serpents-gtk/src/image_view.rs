@@ -441,9 +441,16 @@ pub fn titles(ui: &Rc<Ui>, m: &ChatMessage) -> (String, String) {
 
 // ------------------------------------------------------------------ viewer
 
+/// What the viewer can show.
+enum Photo {
+    Sent(Box<ChatMessage>),
+    /// A person's or group's picture, and the small one that is here already.
+    Profile { jid: String, name: String, small: Option<gdk::Texture> },
+}
+
 struct Viewer {
     ui: Rc<Ui>,
-    items: Vec<ChatMessage>,
+    items: Vec<Photo>,
     index: Cell<usize>,
     page: glib::WeakRef<gtk::Widget>,
     pic: gtk::Picture,
@@ -479,7 +486,14 @@ pub fn open(ui: &Rc<Ui>, m: &ChatMessage) {
             0
         }
     };
+    view(ui, items.into_iter().map(|m| Photo::Sent(Box::new(m))).collect(), index);
+}
 
+pub fn open_profile_picture(ui: &Rc<Ui>, jid: &str, name: &str, small: Option<gdk::Texture>) {
+    view(ui, vec![Photo::Profile { jid: jid.into(), name: name.into(), small }], 0);
+}
+
+fn view(ui: &Rc<Ui>, items: Vec<Photo>, index: usize) {
     let pic = gtk::Picture::new();
     pic.set_can_shrink(true);
     pic.set_content_fit(gtk::ContentFit::ScaleDown);
@@ -678,7 +692,7 @@ pub fn open(ui: &Rc<Ui>, m: &ChatMessage) {
 }
 
 impl Viewer {
-    fn current(&self) -> &ChatMessage {
+    fn current(&self) -> &Photo {
         &self.items[self.index.get()]
     }
 
@@ -691,10 +705,12 @@ impl Viewer {
     }
 
     fn show(self: &Rc<Self>) {
-        let m = self.current().clone();
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
-        let (title, mut subtitle) = titles(&self.ui, &m);
+        let (title, mut subtitle) = match self.current() {
+            Photo::Sent(m) => titles(&self.ui, m),
+            Photo::Profile { name, .. } => (name.clone(), fl!("profile-picture")),
+        };
         if self.items.len() > 1 {
             let index = self.index.get() + 1;
             subtitle = fl!("photo-position", time = subtitle.as_str(), index = index, total = self.items.len());
@@ -702,9 +718,12 @@ impl Viewer {
         if let Some(page) = self.page.upgrade() {
             lightbox::set_titles(&page, &title, &subtitle);
         }
-        let caption = match &m.content {
-            Content::Image { caption: Some(c), .. } => c.as_str(),
-            _ => "",
+        let caption = match self.current() {
+            Photo::Sent(m) => match &m.content {
+                Content::Image { caption: Some(c), .. } => c.as_str(),
+                _ => "",
+            },
+            Photo::Profile { .. } => "",
         };
         self.caption.set_label(caption);
         self.caption.set_visible(!caption.is_empty());
@@ -715,30 +734,41 @@ impl Viewer {
         self.path.replace(None);
 
         // Best available picture now, the full one when it is ready.
-        let key = key_of(&m);
-        let on_disk = m.media_path.as_deref().is_some_and(|p| std::path::Path::new(p).exists());
-        let interim = match cached(&key) {
-            Some(t) => Some(t),
-            // A downloaded photo is there in a moment: nothing meanwhile.
-            None if on_disk => None,
-            None => stand_in(&m),
+        let interim: Option<gdk::Paintable> = match self.current() {
+            Photo::Sent(m) => {
+                let on_disk = m.media_path.as_deref().is_some_and(|p| std::path::Path::new(p).exists());
+                let picture = match cached(&key_of(m)) {
+                    Some(t) => Some(t),
+                    // A downloaded photo is there in a moment: nothing meanwhile.
+                    None if on_disk => None,
+                    None => stand_in(m),
+                };
+                picture.and_then(|t| placeholder(m, &t))
+            }
+            Photo::Profile { small, .. } => small.clone().map(|t| t.upcast()),
         };
-        self.pic.set_paintable(interim.and_then(|t| placeholder(&m, &t)).as_ref());
+        self.pic.set_paintable(interim.as_ref());
         self.spinner.set_visible(true);
         self.hint.set_visible(false);
         // Old photos come from the phone, which takes a few seconds.
         let (v, gen_now) = (Rc::downgrade(self), generation);
         glib::timeout_add_local_once(Duration::from_secs(2), move || {
-            if let Some(v) = v.upgrade().filter(|v| v.generation.get() == gen_now && v.spinner.is_visible()) {
+            if let Some(v) = v.upgrade().filter(|v| v.generation.get() == gen_now && v.spinner.is_visible() && matches!(v.current(), Photo::Sent(_))) {
                 v.hint.set_visible(true);
             }
         });
         let v = Rc::downgrade(self);
+        let (key, jid) = match self.current() {
+            Photo::Sent(m) => (Some(m.key.clone()), String::new()),
+            Photo::Profile { jid, .. } => (None, jid.clone()),
+        };
         glib::spawn_future_local(glib::clone!(
             #[strong(rename_to = backend)] self.ui.backend,
-            #[strong(rename_to = msg_key)] m.key,
             async move {
-                let path = backend.download_media(&msg_key).await;
+                let path = match &key {
+                    Some(key) => backend.download_media(key).await,
+                    None => backend.profile_picture_full(&jid).await.and_then(|p| p.ok_or_else(|| Fault::NotFound.into())),
+                };
                 let tex = match &path {
                     Ok(p) => decode(p.clone(), FULL_MAX).await,
                     Err(e) => Err(e.clone()),
@@ -750,11 +780,13 @@ impl Viewer {
                     Ok(tex) => {
                         v.pic.set_paintable(Some(&tex));
                         v.zoom.set_sensitive(true);
-                        if let Ok(p) = &path {
-                            refresh_inline(key_of(v.current()), p.clone());
+                        if let (Ok(p), Photo::Sent(m)) = (&path, v.current()) {
+                            refresh_inline(key_of(m), p.clone());
                         }
                         v.path.replace(path.ok());
                     }
+                    // The small picture stays.
+                    Err(e) if key.is_none() => log::debug!("full profile picture: {}", e.detail()),
                     Err(e) => v.ui.error(&e),
                 }
                 v.update_cursor();

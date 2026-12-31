@@ -100,6 +100,10 @@ pub fn melody(seconds: u32) -> Vec<u8> {
 
 /// The UI's own icons under the demo's name, where GTK looks for them.
 pub fn install_icons(dir: &Path, id: &str) -> std::io::Result<()> {
+    // Its logo: a plain bubble.
+    let logo = r##"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><path d="M64 14a50 46 0 1 1-26 86L16 110l8-22A50 46 0 0 1 64 14z" fill="#3584e4"/></svg>"##;
+    std::fs::create_dir_all(dir.join("hicolor/scalable/apps"))?;
+    std::fs::write(dir.join(format!("hicolor/scalable/apps/{id}.svg")), logo)?;
     let dir = dir.join("hicolor/symbolic/apps");
     std::fs::create_dir_all(&dir)?;
     macro_rules! icon {

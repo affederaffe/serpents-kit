@@ -11,6 +11,24 @@ use gtk::{glib, pango};
 /// Between the end of the text and the time.
 const GAP: i32 = 10;
 
+/// The narrowest width from `min` to `natural` at which something is at most `height`
+/// high; `natural` if there is none.
+fn narrowest(min: i32, natural: i32, height: i32, height_at: impl Fn(i32) -> i32) -> i32 {
+    if height_at(natural) > height {
+        return natural;
+    }
+    let (mut lo, mut hi) = (min, natural);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if height_at(mid) <= height {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
 mod imp {
     use super::*;
     use std::cell::OnceCell;
@@ -89,7 +107,7 @@ mod imp {
             if for_size < 0 {
                 return (least, natural, -1, -1);
             }
-            let narrowest = crate::hfw_bin::narrowest(least, natural, for_size, |w| self.heights(w).1);
+            let narrowest = super::narrowest(least, natural, for_size, |w| self.heights(w).1);
             (narrowest, natural, -1, -1)
         }
 

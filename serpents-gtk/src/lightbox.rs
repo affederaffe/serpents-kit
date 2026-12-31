@@ -22,24 +22,22 @@ struct Inner {
     base: gtk::Widget,
     page: RefCell<Option<gtk::Widget>>,
     keys: RefCell<Option<KeyHandler>>,
-    /// Over an open dialog the page goes into a window-sized dialog of its
-    /// own instead: dialogs are drawn above the window content.
-    dialog: RefCell<Option<adw::Dialog>>,
+    /// The dialogs it was opened from. They are drawn above everything in the window, so
+    /// they go meanwhile, and come back as they were.
+    beneath: RefCell<Vec<adw::Dialog>>,
 }
 
 impl Inner {
     fn close(&self) {
-        if let Some(d) = self.dialog.take() {
-            self.keys.replace(None);
-            d.close();
-            return;
-        }
         if let Some(page) = self.page.take() {
             self.overlay.remove_overlay(&page);
         }
         self.keys.replace(None);
         self.base.set_can_focus(true);
         self.base.set_can_target(true);
+        for dialog in self.beneath.take() {
+            dialog.present(Some(&self.base));
+        }
     }
 }
 
@@ -48,7 +46,7 @@ impl Lightbox {
     pub fn new(base: &impl IsA<gtk::Widget>) -> Self {
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(base));
-        let inner = Rc::new(Inner { overlay, base: base.clone().upcast(), page: RefCell::default(), keys: RefCell::default(), dialog: RefCell::default() });
+        let inner = Rc::new(Inner { overlay, base: base.clone().upcast(), page: RefCell::default(), keys: RefCell::default(), beneath: RefCell::default() });
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         keys.connect_key_pressed(glib::clone!(
@@ -77,41 +75,13 @@ impl Lightbox {
     pub fn show(&self, page: &gtk::Widget, keys: impl Fn(gdk::Key) -> bool + 'static) {
         let inner = &self.inner;
         inner.close();
-        let window = inner.base.root().and_downcast::<adw::ApplicationWindow>();
-        if let Some(window) = window.filter(|w| w.visible_dialog().is_some()) {
-            let dialog = adw::Dialog::builder()
-                .content_width(window.width())
-                .content_height(window.height())
-                .child(page)
-                .build();
-            dialog.add_css_class("lightbox-dialog");
-            let handler: KeyHandler = Rc::new(keys);
-            let keys = gtk::EventControllerKey::new();
-            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-            // Escape is the dialog's own.
-            keys.connect_key_pressed(glib::clone!(
-                #[strong] handler,
-                move |_, key, _, _| {
-                    if key != gdk::Key::Escape && handler(key) { glib::Propagation::Stop } else { glib::Propagation::Proceed }
-                }
-            ));
-            dialog.add_controller(keys);
-            let weak = Rc::downgrade(inner);
-            dialog.connect_closed(move |d| {
-                if let Some(inner) = weak.upgrade()
-                    && inner.dialog.borrow().as_ref() == Some(d)
-                {
-                    inner.dialog.take();
-                    inner.keys.replace(None);
-                }
-            });
-            inner.keys.replace(Some(handler));
-            inner.dialog.replace(Some(dialog.clone()));
-            dialog.present(Some(&window));
-            if let Some(close) = find(page, "lightbox-close") {
-                close.grab_focus();
+        if let Some(window) = inner.base.root().and_downcast::<adw::ApplicationWindow>() {
+            let open = window.dialogs();
+            let open: Vec<adw::Dialog> = (0..open.n_items()).filter_map(|i| open.item(i).and_downcast()).collect();
+            for dialog in &open {
+                dialog.force_close();
             }
-            return;
+            inner.beneath.replace(open);
         }
         inner.overlay.add_overlay(page);
         inner.page.replace(Some(page.clone()));

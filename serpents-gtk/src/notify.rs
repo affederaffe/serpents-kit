@@ -405,7 +405,7 @@ mod tests {
             key: MsgKey { chat: chat.jid.clone(), id: "A".into(), from_me: false, sender: None },
             sender_name: "A".into(),
             timestamp: 100,
-            content: Content::Text { text: "hi".into(), link_title: None, link_description: None },
+            content: Content::Text { text: "hi".into() },
             styles: vec![],
             quoted: None,
             forwarded: false,

@@ -101,6 +101,24 @@ pub enum InfoKind {
     Notice,
 }
 
+impl InfoKind {
+    /// Those that are only worth a line in the chat: they do not bring it up in the chat
+    /// list, where the last message before them stays.
+    pub const QUIET: [InfoKind; 7] = [
+        InfoKind::ChangedNumber,
+        InfoKind::NumberChanged,
+        InfoKind::Picture,
+        InfoKind::PictureRemoved,
+        InfoKind::SecurityCode,
+        InfoKind::Encrypted,
+        InfoKind::EncryptedNow,
+    ];
+
+    pub fn is_quiet(self) -> bool {
+        Self::QUIET.contains(&self)
+    }
+}
+
 /// What wording a line needs that it does not carry: names and who "you" is.
 pub struct InfoContext<'a> {
     pub name: &'a dyn Fn(&str) -> String,

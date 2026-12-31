@@ -1,7 +1,7 @@
 //! Right pane: one conversation (or channel), its messages and the composer.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -15,9 +15,11 @@ use crate::composer::Composer;
 use crate::{Ui, dialogs, util};
 use crate::edit_bubble::EditBubble;
 use crate::recorder::{Meter, Recorder};
+use crate::row::Row;
 use crate::slide::Slide;
 use crate::i18n::fl;
 use crate::icon_menu::Entry as MenuEntry;
+use crate::message_line::MessageLine;
 
 /// Messages put into the list on opening, and added per step when scrolling up.
 /// GTK's ListView builds widgets for up to ~200 of its items, not just the visible
@@ -33,14 +35,18 @@ const AROUND: u32 = 20;
 /// Rows shown at once when a chat opens; the rest of the page follows in
 /// batches of [`ROW_BATCH`] between frames.
 const FIRST_ROWS: usize = 8;
-const ROW_BATCH: usize = 6;
+const ROW_BATCH: usize = 16;
 /// Most model items (messages, day separators, top row) held at once. GTK's
 /// ListView builds rows for about 200 items and estimates the height of the
 /// rest; with rows of different heights that estimate keeps changing, and
 /// touchpad scrolling then jumps up and down (GNOME/gtk#6344). So the model is
 /// a window that always fits: scrolling up drops the newest, scrolling down
 /// (back) drops the oldest, and both are read from the cache again on return.
-const MAX_ENTRIES: u32 = 150;
+const MAX_ENTRIES: u32 = 120;
+/// More messages are read when so many screens are left of those in the list.
+const AHEAD: f64 = 3.0;
+/// Rows put into the list per frame while one scrolls.
+const FEED: usize = 20;
 
 /// Fetching older messages from the phone, shown in the list's top row.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,6 +101,10 @@ pub struct ChatView {
     menu_button: gtk::MenuButton,
     /// The chat that its menu is for.
     menu_of: RefCell<Option<String>>,
+    /// What is in it.
+    menu: Rc<RefCell<Vec<MenuEntry>>>,
+    /// Whether the open chat's person is blocked, once that is known.
+    blocked: RefCell<Option<(String, bool)>>,
     stack: gtk::Stack,
     /// The message list's model; [`ChatView::view`] builds widgets only for visible rows.
     model: gio::ListStore,
@@ -134,6 +144,16 @@ pub struct ChatView {
     rows: RefCell<HashMap<String, glib::BoxedAnyObject>>,
     /// Older messages are being added from the cache; ignore further edge hits.
     loading_older: Cell<bool>,
+    /// Rows read already, which get into the list a few per frame: above and below it.
+    coming_older: RefCell<VecDeque<glib::BoxedAnyObject>>,
+    coming_newer: RefCell<VecDeque<glib::BoxedAnyObject>>,
+    /// Whether rows are being put in, frame by frame.
+    feeding: Cell<bool>,
+    /// With `coming_newer`, the list gets to the newest message.
+    newer_to_end: Cell<bool>,
+    coast: std::cell::OnceCell<Rc<crate::coast::Coast>>,
+    /// The chat was opened, but not yet with the window in front.
+    opened_unseen: Cell<bool>,
     /// Newer messages are being added back from the cache.
     loading_newer: Cell<bool>,
     /// The list ends with the chat's newest message (not trimmed off below).
@@ -323,7 +343,18 @@ impl ChatView {
         video_button.set_tooltip_text(Some(&fl!("video-call")));
         let info_button = gtk::Button::from_icon_name("help-about-symbolic");
         info_button.set_tooltip_text(Some(&fl!("chat-info")));
-        let menu_button = gtk::MenuButton::builder().icon_name("view-more-symbolic").build();
+        // Without an open chat, there is nothing in it.
+        let menu_button = gtk::MenuButton::builder().icon_name("view-more-symbolic").sensitive(false).build();
+        let menu: Rc<RefCell<Vec<MenuEntry>>> = Rc::default();
+        // Its widgets are made when it is opened.
+        menu_button.set_create_popup_func(glib::clone!(
+            #[strong] menu,
+            move |b| {
+                if b.popover().is_none() {
+                    b.set_popover(Some(&crate::icon_menu::popover(&menu.borrow())));
+                }
+            }
+        ));
         for b in [&call_button, &video_button] {
             b.set_visible(backend.calls().is_some());
         }
@@ -547,7 +578,7 @@ impl ChatView {
         let stack = gtk::Stack::new();
         stack.add_named(
             &adw::StatusPage::builder()
-                .icon_name("user-available-symbolic")
+                .icon_name(crate::app().id)
                 .title(crate::app_name())
                 .description(format!("{}\n{}", fl!("empty-state"), (crate::app().texts.empty_note)()))
                 .build(),
@@ -595,6 +626,12 @@ impl ChatView {
             sticker_button,
             rows: RefCell::new(HashMap::new()),
             loading_older: Cell::new(false),
+            coming_older: RefCell::default(),
+            coming_newer: RefCell::default(),
+            feeding: Cell::new(false),
+            newer_to_end: Cell::new(false),
+            coast: std::cell::OnceCell::new(),
+            opened_unseen: Cell::new(false),
             loading_newer: Cell::new(false),
             at_end,
             following,
@@ -621,6 +658,8 @@ impl ChatView {
             request,
             view_once: Cell::new(false),
             menu_of: RefCell::new(None),
+            menu,
+            blocked: RefCell::default(),
             send,
             names_refreshing: Cell::new(false),
             names_again: Cell::new(false),
@@ -836,11 +875,12 @@ impl ChatView {
             None => self.reload_messages(ui),
         }
         ui.panes.set_show_content(true);
+        self.opened_unseen.set(true);
+        self.mark_seen(ui);
         glib::spawn_future_local(glib::clone!(
             #[strong(rename_to = backend)] ui.backend,
             #[to_owned] jid,
             async move {
-                let _ = backend.mark_read(&jid).await;
                 if backend.store().kind_of(&jid) == ChatKind::Direct {
                     let _ = backend.subscribe_presence(&jid).await;
                 }
@@ -856,7 +896,7 @@ impl ChatView {
     /// it for a moment. If it is not in the list (`loaded`: that holds this
     /// chat's messages), the messages around it are read into it.
     fn show_message(&self, ui: &Rc<Ui>, id: &str, ts: i64, loaded: bool) {
-        if loaded && self.rows.borrow().contains_key(id) {
+        if loaded && self.rows.borrow().get(id).is_some_and(|obj| self.position_of(obj).is_some()) {
             return self.scroll_to_message(id);
         }
         let Some(jid) = self.current() else { return };
@@ -886,7 +926,7 @@ impl ChatView {
                 }
                 chat.phone.set(if complete { PhoneHistory::Exhausted } else { PhoneHistory::Idle });
                 chat.at_end.set(reached_end);
-                chat.rows.borrow_mut().clear();
+                chat.forget_rows();
                 let mut items = chat.entries_for(&messages);
                 items.insert(0, glib::BoxedAnyObject::new(Entry::Older));
                 chat.model.splice(0, chat.model.n_items(), &items);
@@ -945,6 +985,9 @@ impl ChatView {
     /// A new scrolling by code ends the one before.
     fn new_scroll(&self) -> Scroll {
         self.scroll.set(self.scroll.get() + 1);
+        if let Some(coast) = self.coast.get() {
+            coast.stop();
+        }
         Scroll { number: self.scroll.get(), newest: self.scroll.clone() }
     }
 
@@ -991,7 +1034,7 @@ impl ChatView {
         for b in [&self.call_button, &self.video_button, &self.info_button] {
             b.set_sensitive(false);
         }
-        self.menu_button.set_menu_model(None::<&gio::MenuModel>);
+        self.set_menu(vec![]);
         ui.panes.set_show_content(false);
     }
 
@@ -1031,7 +1074,46 @@ impl ChatView {
         }
         self.menu_of.replace(Some(chat.jid.clone()));
         self.menu_button.insert_action_group("conv", Some(&conversation_actions(ui, chat)));
-        self.menu_button.set_menu_model(Some(&conversation_menu(ui, chat)));
+        let blocked = self.blocked.borrow().as_ref().filter(|(who, _)| *who == chat.jid).map(|b| b.1);
+        self.set_menu(conversation_menu(ui, chat, blocked));
+        if blocked.is_none() {
+            self.ask_if_blocked(ui, chat);
+        }
+    }
+
+    fn set_menu(&self, entries: Vec<MenuEntry>) {
+        self.menu_button.set_sensitive(!entries.is_empty());
+        self.menu.replace(entries);
+        self.menu_button.set_popover(None::<&gtk::Popover>);
+    }
+
+    /// Whether the person of a chat is blocked is with the service, not here.
+    fn ask_if_blocked(&self, ui: &Rc<Ui>, chat: &serpents_core::ChatSummary) {
+        if chat.kind != ChatKind::Direct || ui.backend.store().is_me(&chat.jid) {
+            return;
+        }
+        glib::spawn_future_local(glib::clone!(
+            #[strong] ui,
+            #[strong(rename_to = jid)] chat.jid,
+            async move {
+                if let Ok(blocked) = ui.backend.is_blocked(&jid).await {
+                    ui.chat.set_blocked(&ui, &jid, blocked);
+                }
+            }
+        ));
+    }
+
+    /// Someone is blocked, or not any more.
+    pub fn set_blocked(&self, ui: &Rc<Ui>, jid: &str, blocked: bool) {
+        if self.current().as_deref() != Some(jid) {
+            return;
+        }
+        let known = Some((jid.to_string(), blocked));
+        if self.blocked.replace(known.clone()) != known
+            && let Ok(Some(chat)) = ui.backend.store().chat(jid)
+        {
+            self.renew_menu(ui, &chat);
+        }
     }
 
     /// Builds row widgets on demand, and loads older messages when the top is reached.
@@ -1042,7 +1124,7 @@ impl ChatView {
             item.set_activatable(false);
             item.set_selectable(false);
             item.set_focusable(false);
-            item.set_child(Some(&adw::Bin::new()));
+            item.set_child(Some(&Row::default()));
         });
         // The factory lives in the view, which `Ui` owns: hold `Ui` weakly.
         let weak = Rc::downgrade(ui);
@@ -1050,7 +1132,7 @@ impl ChatView {
             let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
             let (Some(ui), Some(bin), Some(obj)) = (
                 weak.upgrade(),
-                item.child().and_downcast::<adw::Bin>(),
+                item.child().and_downcast::<Row>(),
                 item.item().and_downcast::<glib::BoxedAnyObject>(),
             ) else {
                 return;
@@ -1060,16 +1142,16 @@ impl ChatView {
                 Entry::Loading => loading_row(),
                 Entry::Day(day) => day_separator(day),
                 Entry::Message(m) => {
-                    bin.set_widget_name(&m.key.id);
+                    bin.set_message(m.key.id.as_str());
                     message_row(&ui, m)
                 }
             };
             bin.set_child(Some(&widget));
         });
         factory.connect_unbind(|_, item| {
-            if let Some(bin) = item.downcast_ref::<gtk::ListItem>().and_then(|i| i.child()).and_downcast::<adw::Bin>() {
+            if let Some(bin) = item.downcast_ref::<gtk::ListItem>().and_then(|i| i.child()).and_downcast::<Row>() {
                 bin.set_child(None::<&gtk::Widget>);
-                bin.set_widget_name("");
+                bin.set_message("");
                 bin.remove_css_class("found");
             }
         });
@@ -1079,6 +1161,12 @@ impl ChatView {
         // scrolling back continues without a stop.
         if let Some(scroller) = self.view.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() {
             let weak = Rc::downgrade(ui);
+            if let Some(child) = scroller.child() {
+                let weak = weak.clone();
+                let _ = self.coast.set(crate::coast::Coast::attach(&scroller, &child, move |top| {
+                    weak.upgrade().is_none_or(|ui| if top { ui.chat.phone.get() == PhoneHistory::Exhausted } else { ui.chat.at_end.get() })
+                }));
+            }
             let last = Cell::new(0.0);
             scroller.vadjustment().connect_value_changed(move |adj| {
                 // Only while scrolling up: a short chat is "near the top" even at its end.
@@ -1086,17 +1174,18 @@ impl ChatView {
                 let up = adj.value() < previous;
                 let down = adj.value() > previous;
                 let Some(ui) = weak.upgrade() else { return };
+                let ahead = ahead(adj, ui.chat.model.n_items() + PAGE > MAX_ENTRIES);
                 // Arrived at what came meanwhile: it is seen now.
-                if ui.chat.unread.get() > 0 && ui.window.is_active() {
+                if ui.chat.unread.get() > 0 {
                     ui.chat.mark_seen(&ui);
                 }
-                if up && adj.upper() > adj.page_size() && adj.value() < adj.page_size() {
+                if up && adj.upper() > adj.page_size() && adj.value() < ahead {
                     // Later: the adjustment must not change while it notifies.
                     glib::idle_add_local_once(glib::clone!(
                         #[strong] ui,
                         move || ui.chat.load_older_from_cache(&ui)
                     ));
-                } else if down && !ui.chat.at_end.get() && adj.value() + 2.0 * adj.page_size() > adj.upper() {
+                } else if down && !ui.chat.at_end.get() && below(adj) < ahead {
                     // Back towards messages trimmed off below: read them again.
                     glib::idle_add_local_once(glib::clone!(
                         #[strong] ui,
@@ -1118,12 +1207,9 @@ impl ChatView {
     /// Drops model items beyond [`MAX_ENTRIES`] from the bottom (after adding
     /// older ones above); the newest messages are then no longer in the list.
     fn trim_bottom(&self) {
-        let mut trimmed = false;
-        while self.model.n_items() > MAX_ENTRIES {
-            self.drop_item(self.model.n_items() - 1);
-            trimmed = true;
-        }
-        if trimmed {
+        let over = self.model.n_items().saturating_sub(MAX_ENTRIES);
+        if over > 0 {
+            self.drop_items(self.model.n_items() - over, over);
             // No day separator without messages after it.
             if let Some(last) = self.model.item(self.model.n_items() - 1).and_downcast::<glib::BoxedAnyObject>()
                 && matches!(&*last.borrow::<Entry>(), Entry::Day(_))
@@ -1137,13 +1223,12 @@ impl ChatView {
     /// Drops model items beyond [`MAX_ENTRIES`] from the top (below the top
     /// row), after adding newer ones below.
     fn trim_top(&self) {
-        let mut trimmed = false;
-        while self.model.n_items() > MAX_ENTRIES {
-            self.drop_item(1);
-            trimmed = true;
+        let over = self.model.n_items().saturating_sub(MAX_ENTRIES);
+        if over > 0 {
+            self.drop_items(1, over);
         }
         // The first message keeps its day separator.
-        if trimmed
+        if over > 0
             && let Some(first) = self.model.item(1).and_downcast::<glib::BoxedAnyObject>()
         {
             let day = match &*first.borrow::<Entry>() {
@@ -1156,31 +1241,28 @@ impl ChatView {
         }
     }
 
-    /// Removes one model item, and its registration if it is a message.
-    fn drop_item(&self, pos: u32) {
-        if let Some(obj) = self.model.item(pos).and_downcast::<glib::BoxedAnyObject>()
-            && let Entry::Message(m) = &*obj.borrow::<Entry>()
-        {
-            self.rows.borrow_mut().remove(&m.key.id);
+    /// Removes `count` model items from `from` on, and the registration of the messages
+    /// among them.
+    fn drop_items(&self, from: u32, count: u32) {
+        for obj in (from..from + count).filter_map(|i| self.model.item(i).and_downcast::<glib::BoxedAnyObject>()) {
+            if let Entry::Message(m) = &*obj.borrow::<Entry>() {
+                self.rows.borrow_mut().remove(&m.key.id);
+            }
         }
-        self.model.remove(pos);
+        self.model.splice(from, count, &[] as &[glib::BoxedAnyObject]);
     }
 
-    /// The newest message currently in the list.
+    /// The newest message in the list, or about to be.
     fn newest_loaded(&self) -> Option<ChatMessage> {
-        (0..self.model.n_items()).rev().find_map(|i| {
-            let obj = self.model.item(i).and_downcast::<glib::BoxedAnyObject>()?;
-            match &*obj.borrow::<Entry>() {
-                Entry::Message(m) => Some((**m).clone()),
-                _ => None,
-            }
+        self.coming_newer.borrow().iter().rev().find_map(message_of).or_else(|| {
+            (0..self.model.n_items()).rev().find_map(|i| message_of(&self.model.item(i).and_downcast()?))
         })
     }
 
     /// Scrolling back down after older messages pushed the newest out: the next
     /// page of newer cached messages goes below (queried on a worker thread).
     fn load_newer_from_cache(&self, ui: &Rc<Ui>) {
-        if self.at_end.get() || self.loading_newer.replace(true) {
+        if self.at_end.get() || self.loading_older.get() || self.is_feeding() || self.loading_newer.replace(true) {
             return;
         }
         let (Some(chat), Some(newest)) = (self.current(), self.newest_loaded()) else {
@@ -1188,6 +1270,7 @@ impl ChatView {
             return;
         };
         let generation = self.load_generation.get();
+        let newest_id = newest.key.id.clone();
         let store = ui.backend.shared_store();
         glib::spawn_future_local(glib::clone!(
             #[strong] ui,
@@ -1200,8 +1283,8 @@ impl ChatView {
                 let newer = job.await.unwrap_or_default();
                 let chat = &ui.chat;
                 chat.loading_newer.set(false);
-                if chat.load_generation.get() != generation {
-                    return; // another chat was opened meanwhile
+                if chat.load_generation.get() != generation || chat.newest_loaded().is_none_or(|m| m.key.id != newest_id) {
+                    return; // another chat was opened meanwhile, or other rows came
                 }
                 let reached_end = newer.len() < (PAGE + 1) as usize;
                 let mut items = chat.entries_for(&newer);
@@ -1212,11 +1295,9 @@ impl ChatView {
                 {
                     items.remove(0);
                 }
-                chat.model.splice(chat.model.n_items(), 0, &items);
-                chat.trim_top();
-                if reached_end {
-                    chat.at_end.set(true);
-                }
+                chat.newer_to_end.set(reached_end);
+                chat.coming_newer.borrow_mut().extend(items);
+                chat.feed(&ui);
             }
         ));
     }
@@ -1232,14 +1313,14 @@ impl ChatView {
         let generation = self.load_generation.get() + 1;
         self.load_generation.set(generation);
         let Some(jid) = self.current() else {
-            self.rows.borrow_mut().clear();
+            self.forget_rows();
             self.model.remove_all();
             return;
         };
         // Right away: the newest message (one indexed read from the cache) under
         // a spinner, so the chat is there at once; the rest follows.
         let newest = with_days(ui.backend.store().messages(&jid, 1, None).unwrap_or_default());
-        self.rows.borrow_mut().clear();
+        self.forget_rows();
         let mut items = vec![glib::BoxedAnyObject::new(Entry::Loading)];
         items.extend(self.entries_for(&newest));
         self.model.splice(0, self.model.n_items(), &items);
@@ -1260,7 +1341,7 @@ impl ChatView {
                 }
                 // Known to be complete: no top row, no requests.
                 chat.phone.set(if complete { PhoneHistory::Exhausted } else { PhoneHistory::Idle });
-                chat.rows.borrow_mut().clear();
+                chat.forget_rows();
                 let mut items = chat.entries_for(&messages);
                 // Building a row takes a few ms (it is some 30 widgets), and the list
                 // builds every row it holds, not just the visible ones: all at once,
@@ -1320,14 +1401,10 @@ impl ChatView {
         items
     }
 
-    /// The oldest message currently in the list.
+    /// The oldest message in the list, or about to be.
     fn oldest_loaded(&self) -> Option<ChatMessage> {
-        (0..self.model.n_items()).find_map(|i| {
-            let obj = self.model.item(i).and_downcast::<glib::BoxedAnyObject>()?;
-            match &*obj.borrow::<Entry>() {
-                Entry::Message(m) => Some((**m).clone()),
-                _ => None,
-            }
+        self.coming_older.borrow().iter().find_map(message_of).or_else(|| {
+            (0..self.model.n_items()).find_map(|i| message_of(&self.model.item(i).and_downcast()?))
         })
     }
 
@@ -1335,53 +1412,128 @@ impl ChatView {
     /// a worker thread); the view keeps the rows on screen in place. `done` gets
     /// how many messages were added.
     fn prepend_older(&self, ui: &Rc<Ui>, done: impl FnOnce(&Rc<Ui>, usize) + 'static) {
-        let (Some(chat), Some(oldest)) = (self.current(), self.oldest_loaded()) else {
-            done(ui, 0);
-            return;
-        };
         let generation = self.load_generation.get();
-        let store = ui.backend.shared_store();
         glib::spawn_future_local(glib::clone!(
             #[strong] ui,
             async move {
-                // `before` is exclusive; one second later (plus one, for the oldest loaded
-                // message itself) and the id check catch messages sent in the same second.
-                let job = gio::spawn_blocking(move || {
-                    with_days(store.messages(&chat, PAGE + 1, Some(oldest.timestamp + 1)).unwrap_or_default())
-                });
-                let older = job.await.unwrap_or_default();
-                if ui.chat.load_generation.get() != generation {
-                    return; // another chat was opened meanwhile
+                loop {
+                    let (Some(chat), Some(oldest)) = (ui.chat.current(), ui.chat.oldest_loaded()) else {
+                        done(&ui, 0);
+                        return;
+                    };
+                    // `before` is exclusive; one second later (plus one, for the oldest loaded
+                    // message itself) and the id check catch messages sent in the same second.
+                    let store = ui.backend.shared_store();
+                    let job = gio::spawn_blocking(move || {
+                        with_days(store.messages(&chat, PAGE + 1, Some(oldest.timestamp + 1)).unwrap_or_default())
+                    });
+                    let older = job.await.unwrap_or_default();
+                    // Rows put in below take away some at the top.
+                    while ui.chat.load_generation.get() == generation && !ui.chat.coming_newer.borrow().is_empty() {
+                        glib::timeout_future(std::time::Duration::from_millis(20)).await;
+                    }
+                    if ui.chat.load_generation.get() != generation {
+                        return; // another chat was opened meanwhile
+                    }
+                    if ui.chat.oldest_loaded().is_some_and(|m| m.key.id == oldest.key.id) {
+                        let added = ui.chat.insert_older(&ui, &older);
+                        done(&ui, added);
+                        return;
+                    }
                 }
-                let added = ui.chat.insert_older(&older);
-                done(&ui, added);
             }
         ));
     }
 
-    fn insert_older(&self, older: &[(ChatMessage, String)]) -> usize {
-        let mut items = self.entries_for(older);
+    /// Whether rows are waiting to get into the list.
+    fn is_feeding(&self) -> bool {
+        !self.coming_older.borrow().is_empty() || !self.coming_newer.borrow().is_empty()
+    }
+
+    /// Puts what waits into the list, [`FEED`] rows per frame. With every change, GTK takes
+    /// time for all rows there are, and more for the new ones: many small changes cost more
+    /// frames than few larger ones.
+    fn feed(&self, ui: &Rc<Ui>) {
+        if self.feeding.replace(true) {
+            return;
+        }
+        self.view.add_tick_callback(glib::clone!(
+            #[weak] ui,
+            #[upgrade_or] glib::ControlFlow::Break,
+            move |_, _| {
+                let chat = &ui.chat;
+                let older = {
+                    let mut coming = chat.coming_older.borrow_mut();
+                    let from = coming.len().saturating_sub(FEED);
+                    coming.split_off(from)
+                };
+                let newer = {
+                    let mut coming = chat.coming_newer.borrow_mut();
+                    let some = coming.len().min(FEED);
+                    coming.drain(..some).collect::<Vec<_>>()
+                };
+                if older.is_empty() && newer.is_empty() {
+                    chat.feeding.set(false);
+                    // Someone waits at the lower end by now: scrolling on, which is what
+                    // else reads more, does nothing there.
+                    if !chat.at_end.get() && chat.view.vadjustment().is_some_and(|a| below(&a) < a.page_size()) {
+                        chat.load_newer_from_cache(&ui);
+                    }
+                    return glib::ControlFlow::Break;
+                }
+                if !older.is_empty() {
+                    // Below the "load older" row; the view keeps the rows on screen in place.
+                    chat.model.splice(1, 0, &Vec::from(older));
+                    chat.trim_bottom();
+                }
+                if !newer.is_empty() {
+                    chat.model.splice(chat.model.n_items(), 0, &newer);
+                    chat.trim_top();
+                    if chat.coming_newer.borrow().is_empty() && chat.newer_to_end.get() {
+                        chat.at_end.set(true);
+                    }
+                }
+                glib::ControlFlow::Continue
+            }
+        ));
+    }
+
+    /// Forgets the rows of the list, and those still to come.
+    fn forget_rows(&self) {
+        self.rows.borrow_mut().clear();
+        self.coming_older.borrow_mut().clear();
+        self.coming_newer.borrow_mut().clear();
+    }
+
+    fn insert_older(&self, ui: &Rc<Ui>, older: &[(ChatMessage, String)]) -> usize {
+        let items = self.entries_for(older);
         let added = items.iter().filter(|o| matches!(&*o.borrow::<Entry>(), Entry::Message(_))).count();
         if added == 0 {
             return 0;
         }
         // The old first separator repeats the day if the new page ends on it.
         let last_new_day = older.last().map(|(_, d)| d);
-        if let Some(first) = self.model.item(1).and_downcast::<glib::BoxedAnyObject>()
-            && matches!(&*first.borrow::<Entry>(), Entry::Day(d) if Some(d) == last_new_day)
-        {
+        let repeats = |first: &glib::BoxedAnyObject| matches!(&*first.borrow::<Entry>(), Entry::Day(d) if Some(d) == last_new_day);
+        let mut coming = self.coming_older.borrow_mut();
+        if let Some(first) = coming.front() {
+            if repeats(first) {
+                coming.pop_front();
+            }
+        } else if self.model.item(1).and_downcast::<glib::BoxedAnyObject>().is_some_and(|f| repeats(&f)) {
             self.model.remove(1);
         }
-        // Below the "load older" row; the view keeps the rows on screen in place.
-        self.model.splice(1, 0, &std::mem::take(&mut items));
-        self.trim_bottom();
+        for row in items.into_iter().rev() {
+            coming.push_front(row);
+        }
+        drop(coming);
+        self.feed(ui);
         added
     }
 
     /// Scrolled to the top: more from the local cache, and once that is used up,
     /// automatically from the phone.
     fn load_older_from_cache(&self, ui: &Rc<Ui>) {
-        if !self.settled.get() || self.loading_older.replace(true) {
+        if !self.settled.get() || self.loading_newer.get() || self.is_feeding() || self.loading_older.replace(true) {
             return;
         }
         self.prepend_older(ui, |ui, added| {
@@ -1611,15 +1763,19 @@ impl ChatView {
         }
         self.trim_top();
         self.scroll_to_end();
-        if fresh.iter().any(|m| !m.key.from_me) && ui.window.is_active() {
-            self.mark_current_read(ui);
+        if fresh.iter().any(|m| !m.key.from_me) {
+            self.mark_seen(ui);
         }
     }
 
-    /// Marks the open chat as read if its end is in view; what came in while
-    /// reading further up is not seen yet.
+    /// Marks the open chat as read if the user can have seen it: only while the window has
+    /// the focus, and only with the chat's end in view (what came in while reading further
+    /// up is not seen yet), or when it was just opened.
     pub fn mark_seen(&self, ui: &Rc<Ui>) {
-        if self.following.get() {
+        if !ui.window.is_active() {
+            return;
+        }
+        if self.opened_unseen.replace(false) || self.following.get() {
             self.show_unread(0);
             self.mark_current_read(ui);
         }
@@ -2231,8 +2387,6 @@ impl ChatView {
         self.call_button.set_visible(false);
         self.video_button.set_visible(false);
         self.info_button.set_visible(false);
-        let menu = gio::Menu::new();
-        menu.append(Some(&fl!("unfollow-channel")), Some("chan.unfollow"));
         let group = gio::SimpleActionGroup::new();
         let unfollow = gio::SimpleAction::new("unfollow", None);
         unfollow.connect_activate(glib::clone!(
@@ -2250,8 +2404,8 @@ impl ChatView {
             }
         ));
         group.add_action(&unfollow);
-        self.menu_button.set_menu_model(Some(&menu));
         self.menu_button.insert_action_group("chan", Some(&group));
+        self.set_menu(vec![MenuEntry::new(fl!("unfollow-channel"), "list-remove-symbolic", "red", "chan.unfollow")]);
         ui.panes.set_show_content(true);
 
         let list = self.channel_list.clone();
@@ -2308,7 +2462,7 @@ fn message_row(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
     if let Content::Info(info) = &m.content {
         return info_row(ui, m, info);
     }
-    let outer = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let outer = MessageLine::new(m.key.from_me);
     let row: gtk::Widget = outer.clone().upcast();
     outer.add_css_class("message-row");
 
@@ -2348,7 +2502,7 @@ fn message_row(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
         // Only the names open the info: the rest of the line is the bubble's.
         row.set_halign(gtk::Align::Start);
         crate::avatars::opens_info(ui, &row, sender);
-        let name = gtk::Label::new(Some(&display));
+        let name = util::words(Some(&display));
         name.add_css_class("heading");
         name.add_css_class("accent");
         name.add_css_class(&util::sender_class(ui, sender));
@@ -2356,7 +2510,7 @@ fn message_row(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
         name.set_ellipsize(gtk::pango::EllipsizeMode::End);
         row.append(&name);
         if let Some(push) = push {
-            let p = gtk::Label::new(Some(&format!("~{push}")));
+            let p = util::words(Some(&format!("~{push}")));
             p.add_css_class("caption");
             p.add_css_class("dim-label");
             p.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -2365,7 +2519,7 @@ fn message_row(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
         inner.append(&row);
     }
     if m.forwarded {
-        let f = gtk::Label::new(Some(&fl!("forwarded-label")));
+        let f = util::words(Some(&fl!("forwarded-label")));
         f.add_css_class("caption");
         f.add_css_class("dim-label");
         f.set_xalign(0.0);
@@ -2384,7 +2538,7 @@ fn message_row(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
     if m.pinned {
         meta = format!("📌 {meta}");
     }
-    let time = gtk::Label::new(Some(&meta));
+    let time = util::words(Some(&meta));
     time.add_css_class("caption");
     time.add_css_class("dim-label");
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -2401,45 +2555,38 @@ fn message_row(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::Widget {
         inner.append(&footer);
     }
 
-    // Reactions float over the bubble's lower edge.
-    let wrap = gtk::Overlay::new();
-    wrap.set_child(Some(&bubble));
     // A call's line has no menu: nothing to reply to, react to or forward.
     let menu = (!m.revoked && !matches!(m.content, Content::Call { .. })).then(|| attach_message_menu(ui, &row, &bubble, m));
+    let mut wrap: gtk::Widget = bubble.clone().upcast();
+    // Reactions float over the bubble's lower edge.
     if !m.reactions.is_empty() {
+        let over = gtk::Overlay::new();
+        over.set_child(Some(&bubble));
         bubble.set_margin_bottom(14);
         let chip = reaction_chip(ui, m);
         chip.set_halign(if m.key.from_me { gtk::Align::End } else { gtk::Align::Start });
         chip.set_valign(gtk::Align::End);
         chip.set_margin_start(10);
         chip.set_margin_end(10);
-        wrap.add_overlay(&chip);
+        over.add_overlay(&chip);
+        wrap = over.upcast();
     }
     let reacts = !m.revoked
         && !matches!(m.content, Content::System { .. } | Content::Notice { .. } | Content::Unsupported { .. } | Content::Call { .. });
     // In a narrow window the message has all the room; its menu opens with a right
     // click, too.
-    let react = menu.map(|menu| crate::loose::Loose::hide(&message_actions(ui, m, reacts, menu)));
-    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    // The row's height comes from the bubble's width-for-height: keep that
-    // consistent with its height-for-width (see `HfwBin`).
-    let wrap = crate::hfw_bin::HfwBin::new(&wrap);
-    if m.key.from_me {
-        outer.append(&spacer);
-        if let Some(r) = &react {
-            outer.append(r);
-        }
-        outer.append(&wrap);
-    } else {
-        if let Some(p) = &picture {
-            outer.append(p);
-        }
-        outer.append(&wrap);
-        if let Some(r) = &react {
-            outer.append(r);
-        }
-        outer.append(&spacer);
+    if let Some(p) = &picture {
+        outer.set_picture(p);
+    }
+    outer.set_bubble(&wrap);
+    if let Some(menu) = menu {
+        let count = 2 + i32::from(reacts) + i32::from(has_file(m)) + i32::from(ui.backend.can_edit(m));
+        outer.set_buttons(count, glib::clone!(
+            #[weak] ui,
+            #[strong] m,
+            #[upgrade_or_else] || gtk::Box::default().upcast(),
+            move || message_actions(&ui, &m, reacts, menu).upcast()
+        ));
     }
     row
 }
@@ -2456,12 +2603,19 @@ impl Scroll {
     }
 }
 
+fn message_of(row: &glib::BoxedAnyObject) -> Option<ChatMessage> {
+    match &*row.borrow::<Entry>() {
+        Entry::Message(m) => Some((**m).clone()),
+        _ => None,
+    }
+}
+
 /// The widget of the message `id`, if the list has one for it.
 fn row_of(view: &gtk::ListView, id: &str) -> Option<gtk::Widget> {
     let mut row = view.first_child();
     while let Some(r) = row {
-        if let Some(bin) = r.first_child().filter(|b| b.widget_name() == id) {
-            return Some(bin);
+        if let Some(bin) = r.first_child().and_downcast::<Row>().filter(|b| b.message() == id) {
+            return Some(bin.upcast());
         }
         row = r.next_sibling();
     }
@@ -2485,6 +2639,14 @@ fn bubble_of(row: &gtk::Widget) -> Option<gtk::Widget> {
 
 /// As close to the end as counts as being there, in pixels.
 const AT_BOTTOM: f64 = 40.0;
+
+/// So near an end of the list, in pixels, more is read there. If that takes as much away
+/// at the other end (`full`), it must not reach what is on screen: in a high window,
+/// the whole list is only a few screens.
+fn ahead(adj: &gtk::Adjustment, full: bool) -> f64 {
+    let wanted = AHEAD * adj.page_size();
+    if full { wanted.min((adj.upper() - adj.page_size()) / 3.0) } else { wanted }
+}
 
 /// How much of the list lies below what is in view.
 fn below(adj: &gtk::Adjustment) -> f64 {
@@ -2566,7 +2728,7 @@ fn loading_row() -> gtk::Widget {
 }
 
 fn day_separator(day: &str) -> gtk::Widget {
-    let sep = gtk::Label::new(Some(day));
+    let sep = util::words(Some(day));
     sep.add_css_class("caption");
     sep.add_css_class("dim-label");
     sep.add_css_class("day-label");
@@ -2591,7 +2753,7 @@ fn quote_block(ui: &Rc<Ui>, q: &serpents_core::Quoted) -> gtk::Box {
     };
     let block = gtk::Box::new(gtk::Orientation::Vertical, 1);
     block.add_css_class("quote");
-    let name = gtk::Label::new(Some(&who));
+    let name = util::words(Some(&who));
     name.add_css_class("quote-sender");
     if let Some(sender) = q.sender.as_deref().filter(|s| !util::is_me(ui, s)) {
         name.add_css_class(&util::sender_class(ui, sender));
@@ -2600,7 +2762,7 @@ fn quote_block(ui: &Rc<Ui>, q: &serpents_core::Quoted) -> gtk::Box {
     name.set_xalign(0.0);
     name.set_ellipsize(gtk::pango::EllipsizeMode::End);
     block.append(&name);
-    let text = gtk::Label::new(Some(&q.text()));
+    let text = util::words(Some(&q.text()));
     text.set_xalign(0.0);
     text.set_wrap(true);
     text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
@@ -2857,7 +3019,7 @@ fn reaction_chip(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::MenuButton {
     if m.reactions.len() > 1 {
         text.push_str(&format!(" {}", m.reactions.len()));
     }
-    let label = gtk::Label::new(Some(&text));
+    let label = util::words(Some(&text));
     let chip = gtk::MenuButton::builder().child(&label).tooltip_text(fl!("reactions")).build();
     chip.add_css_class("reaction-chip");
     if m.reactions.iter().any(|r| r.sender == ME) {
@@ -2875,7 +3037,7 @@ fn reaction_chip(ui: &Rc<Ui>, m: &ChatMessage) -> gtk::MenuButton {
             .subtitle(if me { fl!("click-to-remove") } else { String::new() })
             .activatable(true)
             .build();
-        let emoji = gtk::Label::new(Some(&r.emoji));
+        let emoji = util::words(Some(&r.emoji));
         emoji.add_css_class("title-2");
         row.add_suffix(&emoji);
         if me {
@@ -2941,7 +3103,7 @@ fn on_reveal(label: &gtk::Label, show: impl Fn(&gtk::Label) + 'static) {
 fn message_text(t: &str, styles: &[StyledRange]) -> gtk::Label {
     let text = t.trim_end().to_string();
     let styles: Vec<StyledRange> = styles.iter().map(|s| StyledRange { end: s.end.min(text.len()), ..*s }).collect();
-    let l = gtk::Label::new(None);
+    let l = util::words(None);
     l.set_markup(&util::message_markup(&text, &styles, false));
     on_reveal(&l, move |l| l.set_markup(&util::message_markup(&text, &styles, true)));
     l.set_wrap(true);
@@ -2971,13 +3133,13 @@ fn call_line(ui: &Rc<Ui>, m: &ChatMessage, video: bool, result: serpents_core::C
     }
     line.append(&icon);
     let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let heading = gtk::Label::new(Some(&title));
+    let heading = util::words(Some(&title));
     heading.set_xalign(0.0);
     heading.add_css_class("heading");
     if missed {
         heading.add_css_class("error");
     }
-    let sub = gtk::Label::new(Some(&detail));
+    let sub = util::words(Some(&detail));
     sub.set_xalign(0.0);
     sub.add_css_class("caption");
     sub.add_css_class("dim-label");
@@ -3032,7 +3194,7 @@ fn count_call(label: &gtk::Label, id: &str) {
 
 /// A system message ("Anna added Ben"): centred, without a bubble.
 fn info_row(ui: &Rc<Ui>, m: &ChatMessage, info: &serpents_core::info::Info) -> gtk::Widget {
-    let label = gtk::Label::new(Some(&info_text(ui, &m.key.chat, info)));
+    let label = util::words(Some(&info_text(ui, &m.key.chat, info)));
     label.set_wrap(true);
     label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     label.set_justify(gtk::Justification::Center);
@@ -3067,18 +3229,7 @@ fn content_widget(ui: &Rc<Ui>, m: &ChatMessage, footer: &gtk::Box) -> (gtk::Widg
     };
     let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
     match &m.content {
-        Content::Text { text, link_title, link_description } => {
-            column.append(&if link_title.is_some() { text_label(text) } else { last_text(text) });
-            if let Some(t) = link_title {
-                let preview = gtk::Label::new(Some(&format!("{t}\n{}", link_description.clone().unwrap_or_default())));
-                preview.set_wrap(true);
-                // Long addresses have no spaces.
-                preview.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-                preview.set_xalign(0.0);
-                preview.add_css_class("caption");
-                column.append(&preview);
-            }
-        }
+        Content::Text { text } => column.append(&last_text(text)),
         c if c.is_view_once() && view_once_note(ui, m, &column) => {}
         Content::Video { caption, view_once: false, .. } => {
             column.append(&crate::media_view::video(ui, m));
@@ -3157,7 +3308,7 @@ fn content_widget(ui: &Rc<Ui>, m: &ChatMessage, footer: &gtk::Box) -> (gtk::Widg
         }
         Content::Poll { question, selectable, .. } => {
             column.append(&text_label(&format!("📊 {question}")));
-            let hint = gtk::Label::new(Some(&if *selectable == 1 { fl!("poll-select-one") } else { fl!("poll-select-many") }));
+            let hint = util::words(Some(&if *selectable == 1 { fl!("poll-select-one") } else { fl!("poll-select-many") }));
             hint.add_css_class("caption");
             hint.add_css_class("dim-label");
             hint.set_xalign(0.0);
@@ -3174,7 +3325,7 @@ fn content_widget(ui: &Rc<Ui>, m: &ChatMessage, footer: &gtk::Box) -> (gtk::Widg
             let mut group_leader: Option<gtk::CheckButton> = None;
             for t in &m.poll_tally {
                 let check = gtk::CheckButton::new();
-                let option = gtk::Label::new(Some(&t.option));
+                let option = util::words(Some(&t.option));
                 option.set_wrap(true);
                 option.set_wrap_mode(gtk::pango::WrapMode::WordChar);
                 option.set_xalign(0.0);
@@ -3208,7 +3359,7 @@ fn content_widget(ui: &Rc<Ui>, m: &ChatMessage, footer: &gtk::Box) -> (gtk::Widg
                         ), |_, _| {});
                     }
                 ));
-                let count = gtk::Label::new(Some(&t.voters.len().to_string()));
+                let count = util::words(Some(&t.voters.len().to_string()));
                 count.add_css_class("dim-label");
                 count.set_valign(gtk::Align::Start);
                 count.set_margin_top(2);
@@ -3571,42 +3722,43 @@ fn pin_action(d: PinDuration) -> (String, &'static str) {
 
 // ------------------------------------------------------- conversation menu
 
-fn conversation_menu(ui: &Ui, chat: &serpents_core::ChatSummary) -> gio::Menu {
+/// `blocked`: whether the person is; `None`: not known yet.
+fn conversation_menu(ui: &Ui, chat: &serpents_core::ChatSummary, blocked: Option<bool>) -> Vec<MenuEntry> {
     let now = util::now();
-    let menu = gio::Menu::new();
+    let mut menu = Vec::new();
     if crate::chat_info::has(ui, &chat.jid) {
-        menu.append(Some(&fl!("chat-info")), Some("conv.info"));
+        menu.push(MenuEntry::new(fl!("chat-info"), "help-about-symbolic", "blue", "conv.info"));
     }
-    // With its keyboard shortcut beside it.
-    menu.append(Some(&fl!("search-in-chat")), Some("app.search"));
-    let timer = gio::Menu::new();
-    for secs in ui.backend.timers() {
-        timer.append(Some(&dialogs::timer_label(*secs)), Some(&format!("conv.timer-{secs}")));
-    }
+    menu.push(MenuEntry::new(fl!("search-in-chat"), "system-search-symbolic", "blue", "app.search"));
     let changeable = chat.kind != ChatKind::Group || ui.backend.groups().is_some_and(|g| g.can_change_groups());
     if changeable {
-        menu.append_submenu(Some(&fl!("disappearing-messages")), &timer);
+        let timers = ui.backend.timers().iter().map(|secs| {
+            let icon = if *secs == chat.ephemeral { "object-select-symbolic" } else { "" };
+            MenuEntry::new(dialogs::timer_label(*secs), icon, "teal", &format!("conv.timer-{secs}"))
+        });
+        menu.push(MenuEntry::submenu(fl!("disappearing-messages"), "document-open-recent-symbolic", "teal", timers.collect()));
     }
-    let section = gio::Menu::new();
-    section.append(Some(&if chat.pinned > 0 { fl!("unpin-chat") } else { fl!("pin-chat") }), Some("conv.pin"));
-    section.append(Some(&if chat.archived { fl!("unarchive") } else { fl!("archive") }), Some("conv.archive"));
-    util::append_mute_menu(&section, "conv", chat.is_muted(now));
-    section.append(Some(&fl!("mark-as-unread")), Some("conv.unread"));
+    menu.push(MenuEntry::line());
+    menu.push(MenuEntry::new(if chat.pinned > 0 { fl!("unpin-chat") } else { fl!("pin-chat") }, "view-pin-symbolic", "orange", "conv.pin"));
+    menu.push(MenuEntry::new(if chat.archived { fl!("unarchive") } else { fl!("archive") }, "package-x-generic-symbolic", "teal", "conv.archive"));
+    menu.push(util::mute_entry("conv", chat.is_muted(now)));
+    menu.push(MenuEntry::new(fl!("mark-as-unread"), "mail-unread-symbolic", "blue", "conv.unread"));
     if ui.backend.has_favourites() {
-        section.append(Some(&if chat.favourite { fl!("remove-from-favourites") } else { fl!("add-to-favourites") }), Some("conv.favourite"));
+        menu.push(crate::sidebar::favourite_entry(chat.favourite, "conv.favourite"));
     }
-    section.append(Some(&if chat.locked { fl!("unlock-chat") } else { fl!("lock-chat") }), Some("conv.lock"));
-    menu.append_section(None, &section);
-    let danger = gio::Menu::new();
-    danger.append(Some(&fl!("clear-chat")), Some("conv.clear"));
-    danger.append(Some(&fl!("delete-chat")), Some("conv.delete"));
-    if chat.kind == ChatKind::Direct {
-        danger.append(Some(&fl!("block")), Some("conv.block"));
-        danger.append(Some(&fl!("unblock")), Some("conv.unblock"));
+    let (label, icon) = if chat.locked { (fl!("unlock-chat"), "changes-allow-symbolic") } else { (fl!("lock-chat"), "changes-prevent-symbolic") };
+    menu.push(MenuEntry::new(label, icon, "green", "conv.lock"));
+    menu.push(MenuEntry::line());
+    menu.push(MenuEntry::new(fl!("delete-chat"), "user-trash-symbolic", "red", "conv.delete"));
+    if chat.kind == ChatKind::Direct && !ui.backend.store().is_me(&chat.jid) {
+        menu.push(if blocked == Some(true) {
+            MenuEntry::new(fl!("unblock"), "action-unavailable-symbolic", "green", "conv.unblock")
+        } else {
+            MenuEntry::new(fl!("block"), "action-unavailable-symbolic", "red", "conv.block")
+        });
     } else if chat.kind == ChatKind::Group && changeable {
-        danger.append(Some(&fl!("exit-group")), Some("conv.leave"));
+        menu.push(MenuEntry::new(fl!("exit-group"), "system-log-out-symbolic", "red", "conv.leave"));
     }
-    menu.append_section(None, &danger);
     menu
 }
 
@@ -3634,8 +3786,18 @@ fn conversation_actions(ui: &Rc<Ui>, chat: &serpents_core::ChatSummary) -> gio::
                 ui.spawn(glib::clone!(
                     #[strong(rename_to = backend)] ui.backend,
                     #[strong] jid,
+                    #[strong] action,
                     async move { backend.chat_action(&jid, action).await }
-                ), |ui, _| ui.toast(fl!("done")));
+                ), glib::clone!(
+                    #[strong] jid,
+                    #[strong] action,
+                    move |ui, _| {
+                        if let A::Block(on) = action {
+                            ui.chat.set_blocked(ui, &jid, on);
+                        }
+                        ui.toast(fl!("done"));
+                    }
+                ));
             }
         ));
         group.add_action(&a);
@@ -3655,9 +3817,8 @@ fn conversation_actions(ui: &Rc<Ui>, chat: &serpents_core::ChatSummary) -> gio::
         ));
         group.add_action(&a);
     }
-    let extra: [(&str, ChatHandler); 4] = [
+    let extra: [(&str, ChatHandler); 3] = [
         ("info", dialogs::chat_info),
-        ("clear", dialogs::confirm_clear_chat),
         ("delete", dialogs::confirm_delete_chat),
         ("leave", dialogs::confirm_leave_group),
     ];

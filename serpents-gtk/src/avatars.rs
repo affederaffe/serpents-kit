@@ -165,45 +165,9 @@ fn info_opener(ui: &Rc<Ui>, jid: &str, widget: adw::Avatar) -> adw::Avatar {
     widget
 }
 
-/// The profile picture of `jid` in the media viewer: the small preview at
-/// once, the full-size picture as soon as it is downloaded.
-pub fn show_full(ui: &Rc<Ui>, jid: &str, name: &str) {
-    let preview = ui.avatars.textures.borrow().get(jid).cloned().flatten();
-    let pic = gtk::Picture::new();
-    pic.set_content_fit(gtk::ContentFit::Contain);
-    pic.set_can_shrink(true);
-    pic.set_paintable(preview.as_ref());
-    let spinner = adw::Spinner::new();
-    spinner.set_size_request(48, 48);
-    spinner.set_halign(gtk::Align::Center);
-    spinner.set_valign(gtk::Align::Center);
-    let body = gtk::Overlay::new();
-    body.set_child(Some(&pic));
-    body.add_overlay(&spinner);
-    body.add_css_class("lightbox-body");
-    body.set_margin_bottom(24);
-    let page = crate::lightbox::frame(ui, name, &fl!("profile-picture"), &[], body.upcast_ref(), None);
-    ui.lightbox.show(&page, |_| false);
-
-    let (pic, spinner) = (pic.downgrade(), spinner.downgrade());
-    glib::spawn_future_local(glib::clone!(
-        #[strong(rename_to = backend)] ui.backend,
-        #[to_owned] jid,
-        async move {
-            let full = match backend.profile_picture_full(&jid).await {
-                Ok(Some(path)) => gtk::gio::spawn_blocking(move || gdk::Texture::from_filename(&path).ok()).await.ok().flatten(),
-                Ok(None) => None,
-                Err(e) => {
-                    log::debug!("full profile picture of {jid}: {}", e.detail());
-                    None
-                }
-            };
-            if let Some(s) = spinner.upgrade() {
-                s.set_visible(false);
-            }
-            if let (Some(full), Some(pic)) = (full, pic.upgrade()) {
-                pic.set_paintable(Some(&full));
-            }
-        }
-    ));
+/// The profile picture of `jid` in the photo viewer: the small one at once, the full-size
+/// one as soon as it is downloaded.
+fn show_full(ui: &Rc<Ui>, jid: &str, name: &str) {
+    let small = ui.avatars.textures.borrow().get(jid).cloned().flatten();
+    crate::image_view::open_profile_picture(ui, jid, name, small);
 }
